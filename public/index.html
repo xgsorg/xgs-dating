@@ -1,0 +1,50 @@
+<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>XGS DATING</title><link rel="icon" href="/assets/logo.jpg">
+<link rel="stylesheet" href="/style.css"></head><body>
+<header><img src="/assets/logo.jpg" alt="XGS"><span>XGS DATING</span>
+<nav id="nav" hidden>
+<button data-tab="discover">Découvrir</button><button data-tab="likes">Qui t'a aimé</button>
+<button data-tab="matches">Matchs</button><button data-tab="premium">Premium</button>
+<button data-tab="profile">Profil</button><button id="logout">Sortir</button></nav></header>
+
+<main>
+<section id="auth">
+<img class="hero" src="/assets/logo.jpg" alt="XGS DATING">
+<h1>XGS DATING</h1><p class="tag">Rencontre. Match. Discute.</p>
+<div class="card">
+<div class="tabs"><button id="tab-login" class="on">Connexion</button><button id="tab-register">Inscription</button></div>
+<form id="login-form"><input name="email" type="email" placeholder="Email" required>
+<input name="password" type="password" placeholder="Mot de passe" required>
+<button class="gold">Se connecter</button></form>
+<form id="register-form" hidden>
+<input name="name" placeholder="Prénom / pseudo" required>
+<input name="email" type="email" placeholder="Email" required>
+<input name="password" type="password" placeholder="Mot de passe (8+ caractères)" required minlength="8">
+<input name="age" type="number" min="18" max="120" placeholder="Âge (18+)" required>
+<input name="city" placeholder="Ville">
+<input name="interests" placeholder="Intérêts (musique, sport...)">
+<textarea name="bio" placeholder="Ta bio"></textarea>
+<input name="photo_url" placeholder="URL de photo (optionnel)">
+<label class="check"><input type="checkbox" name="adult" required> Je confirme avoir 18 ans ou plus et j'accepte les <a href="/terms">conditions</a> et la <a href="/privacy">confidentialité</a>.</label>
+<button class="gold">Créer mon compte</button></form>
+<p id="auth-error" class="err"></p></div></section>
+
+<section id="app" hidden>
+<div id="view-discover" class="view"><div id="card-area"></div></div>
+<div id="view-likes" class="view" hidden><h2>Qui t'a aimé</h2><div id="likes-area"></div></div>
+<div id="view-matches" class="view" hidden><h2>Tes matchs</h2><div id="matches-area"></div>
+<div id="chat" hidden><h3 id="chat-title"></h3><div id="chat-msgs"></div>
+<form id="chat-form"><input id="chat-input" placeholder="Ton message..." maxlength="2000" required>
+<button class="gold">Envoyer</button></form></div></div>
+<div id="view-premium" class="view" hidden><h2>Premium</h2><div id="plans"></div></div>
+<div id="view-profile" class="view" hidden><h2>Mon profil</h2>
+<form id="profile-form"><input name="name" placeholder="Nom"><input name="age" type="number" min="18">
+<input name="city" placeholder="Ville"><input name="interests" placeholder="Intérêts">
+<textarea name="bio" placeholder="Bio"></textarea><input name="photo_url" placeholder="URL photo">
+<button class="gold">Enregistrer</button></form>
+<form id="photo-form"><label>Ou téléverse une photo : <input type="file" name="photo" accept="image/*"></label>
+<button class="gold">Téléverser</button></form><p id="profile-msg"></p></div>
+</section></main>
+<footer>XGS DATING — 18+ seulement · <a href="/terms">Conditions</a> · <a href="/privacy">Confidentialité</a></footer>
+<script src="/app.js"></script></body></html>
