@@ -1,9 +1,27 @@
 # XGS DATING
 
-Site de dating autonome : inscription/connexion, profils, découverte Like/Pass/Super Like,
-matchs mutuels, messagerie entre matchs, « Qui t'a aimé », Premium Plus 14,99 $ CAD et
-Gold 29,99 $ CAD via Stripe Checkout. Node.js + Express + SQLite intégré (node:sqlite),
-aucune compilation native. 18+ seulement.
+Site de dating autonome : inscription/connexion, profils avec galerie de photos,
+découverte Like/Pass/Super Like, matchs mutuels, messagerie entre matchs,
+« Qui t'a aimé », Premium Plus 14,99 $ CAD et Gold 29,99 $ CAD via Stripe Checkout.
+Node.js + Express. 18+ seulement.
+
+## Base de données persistante (OBLIGATOIRE en production)
+⚠️ Sur Railway/Render gratuit, le disque est **éphémère** : sans base externe, les
+comptes, profils, messages ET photos sont **effacés à chaque redéploiement**.
+Le site utilise donc **Postgres externe** dès que `DATABASE_URL` est défini, et les
+photos téléversées sont stockées **dans la base** (servies par `/api/photo/:id`),
+donc tout survit aux redéploiements. Sans `DATABASE_URL`, repli SQLite local
+(développement seulement).
+
+### Brancher Neon (Postgres gratuit, sans carte)
+1. Crée un compte sur https://neon.tech (gratuit) → **New Project** (ex. `xgs-dating`).
+2. Dashboard Neon → **Connection string** → copie la chaîne complète
+   `postgres://...@...neon.tech/...?sslmode=require`.
+3. Railway → projet → service `xgs-dating` → **Variables** → ajoute :
+   `DATABASE_URL` = la chaîne copiée (colle-la toi-même, jamais dans un chat).
+4. **Deploy**. Vérifie `https://<ton-site>/api/health` →
+   `{"db":"postgres","persistent":true,...}`. Les tables se créent toutes seules
+   au premier démarrage.
 
 ## Lancer en local
 ```bash
@@ -20,9 +38,8 @@ npm start              # http://localhost:3000
    Ou **New → Web Service** manuellement : Build `npm install`, Start `npm start`.
 4. Note l'URL fournie, ex. `https://xgs-dating.onrender.com`.
    ⚠️ Plan gratuit : le service s'endort après inactivité (premier chargement lent) et le
-   disque est éphémère — la base SQLite et les photos téléversées sont perdues à chaque
-   redéploiement/redémarrage. Pour de vrais utilisateurs, passe à un disque persistant
-   Render (payant) ou à une base externe, et définis `DB_PATH` sur le disque monté.
+   disque est éphémère. Définis `DATABASE_URL` (Neon gratuit, voir plus haut) : comptes
+   et photos vivent alors dans Postgres et survivent aux redéploiements.
 
 ## Domaine xgsdating.eu.org (deSEC)
 Une fois la demande EU.org approuvée :
@@ -50,11 +67,12 @@ Une fois la demande EU.org approuvée :
    14,99 $ / 29,99 $ CAD (30 jours) sont utilisés automatiquement.
 
 ## Variables d'environnement
-Voir `.env.example` : PORT, SESSION_SECRET, BASE_URL, STRIPE_SECRET_KEY,
-STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_PLUS, STRIPE_PRICE_GOLD, DB_PATH (optionnel).
+Voir `.env.example` : `DATABASE_URL` (Postgres Neon — obligatoire en production),
+PORT, BASE_URL, STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_PLUS,
+STRIPE_PRICE_GOLD. `DB_PATH` seulement pour le repli SQLite local.
 
 ## Sécurité / modération
 Mots de passe hachés (scrypt), sessions par cookie HttpOnly, vérification 18+ à
 l'inscription, boutons Signaler/Bloquer, messagerie réservée aux matchs mutuels.
 Aucun compte admin n'est créé par défaut ; les signalements sont dans la table
-`reports` de la base SQLite.
+`reports` de la base de données.

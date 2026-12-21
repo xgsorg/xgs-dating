@@ -4,42 +4,88 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const multer = require('multer');
-const { DatabaseSync } = require('node:sqlite');
 
 const PORT = process.env.PORT || 3000;
 const BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
-const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'xgs.db');
-fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-fs.mkdirSync(path.join(__dirname, 'public', 'uploads'), { recursive: true });
 
-const db = new DatabaseSync(DB_PATH);
-db.exec(`
-CREATE TABLE IF NOT EXISTS users(
- id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT UNIQUE NOT NULL, pass_hash TEXT NOT NULL,
- name TEXT NOT NULL, age INTEGER NOT NULL, city TEXT DEFAULT '', bio TEXT DEFAULT '',
- interests TEXT DEFAULT '', photo_url TEXT DEFAULT '', plan TEXT DEFAULT 'free',
- premium_until INTEGER DEFAULT 0, created_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS swipes(user_id INTEGER NOT NULL, target_id INTEGER NOT NULL, action TEXT NOT NULL,
- created_at INTEGER NOT NULL, PRIMARY KEY(user_id,target_id));
-CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, sender_id INTEGER NOT NULL,
- receiver_id INTEGER NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, read_at INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS blocks(user_id INTEGER NOT NULL, blocked_id INTEGER NOT NULL, PRIMARY KEY(user_id,blocked_id));
-CREATE TABLE IF NOT EXISTS photos(id INTEGER PRIMARY KEY AUTOINCREMENT,
- user_id INTEGER NOT NULL, url TEXT NOT NULL, is_main INTEGER DEFAULT 0, created_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY AUTOINCREMENT, reporter_id INTEGER NOT NULL,
- reported_id INTEGER NOT NULL, reason TEXT DEFAULT '', created_at INTEGER NOT NULL);
-`);
+// ---------------------------------------------------------------------------
+// Database: external Postgres when DATABASE_URL is set (production on Railway:
+// the local disk is ephemeral, so SQLite + uploaded files are wiped on every
+// redeploy). SQLite fallback for local dev only.
+// Photos are stored IN the database (photos.data) and served at /api/photo/:id,
+// so they survive redeploys too.
+// ---------------------------------------------------------------------------
+const USE_PG = !!process.env.DATABASE_URL;
+let pool = null, sqlite = null;
+if (USE_PG) {
+  const { Pool, types } = require('pg');
+  types.setTypeParser(20, v => parseInt(v, 10)); // int8 -> number (timestamps)
+  const url = process.env.DATABASE_URL;
+  pool = new Pool({
+    connectionString: url,
+    ssl: /sslmode=require|neon\.tech|railway|render\.com|supabase/.test(url)
+      ? { rejectUnauthorized: false } : undefined,
+    max: 5,
+  });
+} else {
+  const { DatabaseSync } = require('node:sqlite');
+  const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'xgs.db');
+  fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
+  sqlite = new DatabaseSync(DB_PATH);
+}
+const toPg = sql => { let i = 0; return sql.replace(/\?/g, () => '$' + (++i)); };
+async function q(sql, params = []) {
+  if (USE_PG) return (await pool.query(toPg(sql), params)).rows;
+  const st = sqlite.prepare(sql);
+  return /^\s*(SELECT|WITH)/i.test(sql) ? st.all(...params) : (st.run(...params), []);
+}
+async function one(sql, params = []) { return (await q(sql, params))[0] || null; }
+async function insertId(sql, params = []) {
+  if (USE_PG) return Number((await pool.query(toPg(sql) + ' RETURNING id', params)).rows[0].id);
+  return Number(sqlite.prepare(sql).run(...params).lastInsertRowid);
+}
 
-db.prepare(`INSERT INTO photos(user_id,url,is_main,created_at) SELECT id,photo_url,1,created_at FROM users
- WHERE photo_url LIKE '/uploads/%' AND id NOT IN (SELECT user_id FROM photos)`).run();
+async function initDb() {
+  const ID = USE_PG ? 'SERIAL PRIMARY KEY' : 'INTEGER PRIMARY KEY AUTOINCREMENT';
+  const BIG = USE_PG ? 'BIGINT' : 'INTEGER';
+  const BLOB = USE_PG ? 'BYTEA' : 'BLOB';
+  const stmts = [
+    `CREATE TABLE IF NOT EXISTS users(
+      id ${ID}, email TEXT UNIQUE NOT NULL, pass_hash TEXT NOT NULL,
+      name TEXT NOT NULL, age INTEGER NOT NULL, city TEXT DEFAULT '', bio TEXT DEFAULT '',
+      interests TEXT DEFAULT '', photo_url TEXT DEFAULT '', plan TEXT DEFAULT 'free',
+      premium_until ${BIG} DEFAULT 0, created_at ${BIG} NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires ${BIG} NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS swipes(user_id INTEGER NOT NULL, target_id INTEGER NOT NULL, action TEXT NOT NULL,
+      created_at ${BIG} NOT NULL, PRIMARY KEY(user_id,target_id))`,
+    `CREATE TABLE IF NOT EXISTS messages(id ${ID}, sender_id INTEGER NOT NULL,
+      receiver_id INTEGER NOT NULL, body TEXT NOT NULL, created_at ${BIG} NOT NULL, read_at ${BIG} DEFAULT 0)`,
+    `CREATE TABLE IF NOT EXISTS blocks(user_id INTEGER NOT NULL, blocked_id INTEGER NOT NULL, PRIMARY KEY(user_id,blocked_id))`,
+    `CREATE TABLE IF NOT EXISTS photos(id ${ID},
+      user_id INTEGER NOT NULL, url TEXT DEFAULT '', data ${BLOB}, mime TEXT DEFAULT '',
+      is_main INTEGER DEFAULT 0, created_at ${BIG} NOT NULL)`,
+    `CREATE TABLE IF NOT EXISTS reports(id ${ID}, reporter_id INTEGER NOT NULL,
+      reported_id INTEGER NOT NULL, reason TEXT DEFAULT '', created_at ${BIG} NOT NULL)`,
+  ];
+  for (const s of stmts) await q(s);
+  // Migrate older photos tables that predate in-DB storage.
+  for (const col of [`data ${BLOB}`, `mime TEXT DEFAULT ''`]) {
+    try { await q(`ALTER TABLE photos ADD COLUMN ${USE_PG ? 'IF NOT EXISTS ' : ''}${col}`); } catch (e) { /* already there */ }
+  }
+  // Legacy: photo_url pointing at an old /uploads file becomes a gallery row.
+  await q(`INSERT INTO photos(user_id,url,is_main,created_at) SELECT id,photo_url,1,created_at FROM users
+    WHERE photo_url LIKE '/uploads/%' AND id NOT IN (SELECT user_id FROM photos)`);
+}
+
 const app = express();
+const h = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
 // Stripe webhook needs raw body - register before json parser
 let stripe = null;
 if (process.env.STRIPE_SECRET_KEY) {
   try { stripe = require('stripe')(process.env.STRIPE_SECRET_KEY); } catch (e) { console.error('Stripe init failed', e.message); }
 }
-app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), (req, res) => {
+app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), h(async (req, res) => {
   if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) return res.status(503).send('webhook not configured');
   let event;
   try { event = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], process.env.STRIPE_WEBHOOK_SECRET); }
@@ -48,54 +94,62 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), (req,
     const s = event.data.object;
     const uid = Number(s.metadata && s.metadata.user_id);
     const plan = (s.metadata && s.metadata.plan) || 'plus';
-    if (uid) db.prepare('UPDATE users SET plan=?, premium_until=? WHERE id=?')
-      .run(plan, Date.now() + 30 * 24 * 3600 * 1000, uid);
+    if (uid) await q('UPDATE users SET plan=?, premium_until=? WHERE id=?',
+      [plan, Date.now() + 30 * 24 * 3600 * 1000, uid]);
   }
   res.json({ received: true });
-});
+}));
 app.use(express.json({ limit: '1mb' }));
 app.use(express.static(path.join(__dirname, 'public')));
 
 function hashPass(pw) {
   const salt = crypto.randomBytes(16).toString('hex');
-  const h = crypto.scryptSync(pw, salt, 64).toString('hex');
-  return salt + ':' + h;
+  const hh = crypto.scryptSync(pw, salt, 64).toString('hex');
+  return salt + ':' + hh;
 }
 function verifyPass(pw, stored) {
-  const [salt, h] = String(stored).split(':');
-  if (!salt || !h) return false;
+  const [salt, hh] = String(stored).split(':');
+  if (!salt || !hh) return false;
   const calc = crypto.scryptSync(pw, salt, 64);
-  return crypto.timingSafeEqual(calc, Buffer.from(h, 'hex'));
+  return crypto.timingSafeEqual(calc, Buffer.from(hh, 'hex'));
 }
-function makeSession(res, userId) {
+async function makeSession(res, userId) {
   const token = crypto.randomBytes(32).toString('hex');
   const th = crypto.createHash('sha256').update(token).digest('hex');
-  db.prepare('INSERT INTO sessions(token_hash,user_id,expires) VALUES(?,?,?)')
-    .run(th, userId, Date.now() + 30 * 24 * 3600 * 1000);
+  await q('INSERT INTO sessions(token_hash,user_id,expires) VALUES(?,?,?)',
+    [th, userId, Date.now() + 30 * 24 * 3600 * 1000]);
   res.setHeader('Set-Cookie',
     `xgs_session=${token}; HttpOnly; Path=/; Max-Age=${30 * 24 * 3600}; SameSite=Lax${BASE_URL.startsWith('https') ? '; Secure' : ''}`);
 }
-function auth(req, res, next) {
+const auth = h(async (req, res, next) => {
   const m = /(?:^|;\s*)xgs_session=([a-f0-9]+)/.exec(req.headers.cookie || '');
   if (!m) return res.status(401).json({ error: 'Non connecté' });
   const th = crypto.createHash('sha256').update(m[1]).digest('hex');
-  const s = db.prepare('SELECT * FROM sessions WHERE token_hash=? AND expires>?').get(th, Date.now());
+  const s = await one('SELECT * FROM sessions WHERE token_hash=? AND expires>?', [th, Date.now()]);
   if (!s) return res.status(401).json({ error: 'Session expirée' });
-  req.user = db.prepare('SELECT * FROM users WHERE id=?').get(s.user_id);
+  req.user = await one('SELECT * FROM users WHERE id=?', [s.user_id]);
   if (!req.user) return res.status(401).json({ error: 'Non connecté' });
   next();
+});
+const isPremium = u => Number(u.premium_until) > Date.now() && u.plan !== 'free';
+async function photosOf(uid) {
+  const rows = await q(`SELECT id,url,is_main,(data IS NOT NULL) AS has_data FROM photos
+    WHERE user_id=? ORDER BY is_main DESC,id ASC`, [uid]);
+  return rows.map(p => ({ id: p.id, is_main: !!Number(p.is_main),
+    url: (p.has_data === true || p.has_data === 1) ? '/api/photo/' + p.id : p.url }));
 }
-const isPremium = u => u.premium_until > Date.now() && u.plan !== 'free';
-const photosOf = uid => db.prepare('SELECT id,url,is_main FROM photos WHERE user_id=? ORDER BY is_main DESC,id ASC').all(uid)
-  .map(p=>({id:p.id,url:p.url,is_main:!!p.is_main}));
-const pub = u => { const photos=photosOf(u.id); const main=photos.find(p=>p.is_main)||photos[0];
- return { id: u.id, name: u.name, age: u.age, city: u.city, bio: u.bio, interests: u.interests,
-  photo_url: main?main.url:u.photo_url, photos, plan: isPremium(u) ? u.plan : 'free' }; };
+async function pub(u) {
+  const photos = await photosOf(u.id);
+  const main = photos.find(p => p.is_main) || photos[0];
+  return { id: u.id, name: u.name, age: u.age, city: u.city, bio: u.bio, interests: u.interests,
+    photo_url: main ? main.url : u.photo_url, photos, plan: isPremium(u) ? u.plan : 'free' };
+}
 const clean = (v, n) => String(v == null ? '' : v).trim().slice(0, n);
 
-app.get('/api/health', (req, res) => res.json({ ok: true, name: 'XGS DATING', payments: !!stripe }));
+app.get('/api/health', (req, res) => res.json({ ok: true, name: 'XGS DATING', payments: !!stripe,
+  db: USE_PG ? 'postgres' : 'sqlite', persistent: USE_PG }));
 
-app.post('/api/register', (req, res) => {
+app.post('/api/register', h(async (req, res) => {
   const { email, password, name, age, city, bio, interests, photo_url, adult } = req.body || {};
   const em = clean(email, 200).toLowerCase();
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(em)) return res.status(400).json({ error: 'Email invalide' });
@@ -104,179 +158,210 @@ app.post('/api/register', (req, res) => {
   const a = Number(age);
   if (!adult || !Number.isInteger(a) || a < 18 || a > 120)
     return res.status(400).json({ error: 'Tu dois avoir 18 ans ou plus' });
-  if (db.prepare('SELECT id FROM users WHERE email=?').get(em))
+  if (await one('SELECT id FROM users WHERE email=?', [em]))
     return res.status(409).json({ error: 'Compte déjà existant avec cet email' });
-  const r = db.prepare(`INSERT INTO users(email,pass_hash,name,age,city,bio,interests,photo_url,created_at)
-    VALUES(?,?,?,?,?,?,?,?,?)`).run(em, hashPass(String(password)), clean(name, 60), a,
-    clean(city, 80), clean(bio, 500), clean(interests, 300), clean(photo_url, 500), Date.now());
-  makeSession(res, Number(r.lastInsertRowid));
-  res.status(201).json({ user: pub(db.prepare('SELECT * FROM users WHERE id=?').get(Number(r.lastInsertRowid))) });
-});
+  const id = await insertId(`INSERT INTO users(email,pass_hash,name,age,city,bio,interests,photo_url,created_at)
+    VALUES(?,?,?,?,?,?,?,?,?)`, [em, hashPass(String(password)), clean(name, 60), a,
+    clean(city, 80), clean(bio, 500), clean(interests, 300), clean(photo_url, 500), Date.now()]);
+  await makeSession(res, id);
+  res.status(201).json({ user: await pub(await one('SELECT * FROM users WHERE id=?', [id])) });
+}));
 
-app.post('/api/login', (req, res) => {
+app.post('/api/login', h(async (req, res) => {
   const em = clean(req.body && req.body.email, 200).toLowerCase();
-  const u = db.prepare('SELECT * FROM users WHERE email=?').get(em);
+  const u = await one('SELECT * FROM users WHERE email=?', [em]);
   if (!u || !verifyPass(String((req.body || {}).password || ''), u.pass_hash))
     return res.status(401).json({ error: 'Email ou mot de passe incorrect' });
-  makeSession(res, u.id);
-  res.json({ user: pub(u) });
-});
-app.post('/api/logout', auth, (req, res) => {
+  await makeSession(res, u.id);
+  res.json({ user: await pub(u) });
+}));
+app.post('/api/logout', auth, h(async (req, res) => {
   const m = /(?:^|;\s*)xgs_session=([a-f0-9]+)/.exec(req.headers.cookie || '');
-  if (m) db.prepare('DELETE FROM sessions WHERE token_hash=?')
-    .run(crypto.createHash('sha256').update(m[1]).digest('hex'));
+  if (m) await q('DELETE FROM sessions WHERE token_hash=?',
+    [crypto.createHash('sha256').update(m[1]).digest('hex')]);
   res.setHeader('Set-Cookie', 'xgs_session=; HttpOnly; Path=/; Max-Age=0');
   res.json({ ok: true });
-});
-app.get('/api/me', auth, (req, res) => res.json({ user: { ...pub(req.user), email: req.user.email } }));
+}));
+app.get('/api/me', auth, h(async (req, res) =>
+  res.json({ user: { ...(await pub(req.user)), email: req.user.email } })));
 
-app.put('/api/profile', auth, (req, res) => {
+app.put('/api/profile', auth, h(async (req, res) => {
   const { name, age, city, bio, interests, photo_url } = req.body || {};
   const a = age == null ? req.user.age : Number(age);
   if (!Number.isInteger(a) || a < 18 || a > 120) return res.status(400).json({ error: 'Âge 18+ requis' });
-  db.prepare('UPDATE users SET name=?,age=?,city=?,bio=?,interests=?,photo_url=? WHERE id=?').run(
-    clean(name, 60) || req.user.name, a, clean(city, 80), clean(bio, 500),
-    clean(interests, 300), clean(photo_url, 500), req.user.id);
-  res.json({ user: pub(db.prepare('SELECT * FROM users WHERE id=?').get(req.user.id)) });
-});
+  await q('UPDATE users SET name=?,age=?,city=?,bio=?,interests=?,photo_url=? WHERE id=?',
+    [clean(name, 60) || req.user.name, a, clean(city, 80), clean(bio, 500),
+     clean(interests, 300), clean(photo_url, 500) || req.user.photo_url, req.user.id]);
+  res.json({ user: await pub(await one('SELECT * FROM users WHERE id=?', [req.user.id])) });
+}));
 
-const upload = multer({ storage: multer.diskStorage({
-  destination: path.join(__dirname, 'public', 'uploads'),
-  filename: (req, file, cb) => cb(null, req.user.id + '-' + Date.now() +
-    (path.extname(file.originalname).toLowerCase().match(/^\.(jpg|jpeg|png|webp|gif)$/) ? path.extname(file.originalname).toLowerCase() : '.jpg'))
-}), limits: { fileSize: 5 * 1024 * 1024 },
+// Photos: memory upload -> stored as blob in DB, served from /api/photo/:id
+const upload = multer({ storage: multer.memoryStorage(),
+  limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, file, cb) => cb(null, /^image\/(jpeg|png|webp|gif)$/.test(file.mimetype)) });
-const MAX_PHOTOS=10;
-function addPhotos(req,files){
- const cur=db.prepare('SELECT COUNT(*) c FROM photos WHERE user_id=?').get(req.user.id).c;
- if(cur+files.length>MAX_PHOTOS){files.forEach(f=>fs.unlink(f.path,()=>{}));
-  return {error:`Maximum ${MAX_PHOTOS} photos. Tu en as déjà ${cur}.`};}
- const added=[];
- for(const f of files){const url='/uploads/'+f.filename;const isMain=cur===0&&added.length===0?1:0;
-  const r=db.prepare('INSERT INTO photos(user_id,url,is_main,created_at) VALUES(?,?,?,?)').run(req.user.id,url,isMain,Date.now());
-  if(isMain)db.prepare('UPDATE users SET photo_url=? WHERE id=?').run(url,req.user.id);
-  added.push({id:Number(r.lastInsertRowid),url,is_main:!!isMain});}
- return {added};
+const MAX_PHOTOS = 10;
+async function addPhotos(req, files) {
+  const cur = Number((await one('SELECT COUNT(*) c FROM photos WHERE user_id=?', [req.user.id])).c);
+  if (cur + files.length > MAX_PHOTOS)
+    return { error: `Maximum ${MAX_PHOTOS} photos. Tu en as déjà ${cur}.` };
+  const added = [];
+  for (const f of files) {
+    const isMain = cur === 0 && added.length === 0 ? 1 : 0;
+    const id = await insertId('INSERT INTO photos(user_id,url,data,mime,is_main,created_at) VALUES(?,?,?,?,?,?)',
+      [req.user.id, '', f.buffer, f.mimetype, isMain, Date.now()]);
+    const url = '/api/photo/' + id;
+    await q('UPDATE photos SET url=? WHERE id=?', [url, id]);
+    if (isMain) await q('UPDATE users SET photo_url=? WHERE id=?', [url, req.user.id]);
+    added.push({ id, url, is_main: !!isMain });
+  }
+  return { added };
 }
-app.get('/api/photos',auth,(req,res)=>res.json({photos:photosOf(req.user.id),max:MAX_PHOTOS}));
-app.post('/api/photos',auth,upload.array('photos',MAX_PHOTOS),(req,res)=>{
- if(!req.files||!req.files.length)return res.status(400).json({error:'Choisis au moins une image (jpg/png/webp/gif, 5 Mo max chacune)'});
- const r=addPhotos(req,req.files); if(r.error)return res.status(400).json(r);
- res.status(201).json({photos:photosOf(req.user.id),added:r.added});});
-app.post('/api/profile/photo', auth, upload.single('photo'), (req, res) => {
+app.get('/api/photo/:id', h(async (req, res) => {
+  const ph = await one('SELECT data,mime FROM photos WHERE id=?', [Number(req.params.id)]);
+  if (!ph || !ph.data) return res.status(404).send('Photo introuvable');
+  res.setHeader('Content-Type', ph.mime || 'image/jpeg');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  // pg returns BYTEA as Buffer; guard the hex-string form just in case.
+  res.send(Buffer.isBuffer(ph.data) ? ph.data
+    : typeof ph.data === 'string' && ph.data.startsWith('\\x')
+      ? Buffer.from(ph.data.slice(2), 'hex') : Buffer.from(ph.data));
+}));
+app.get('/api/photos', auth, h(async (req, res) =>
+  res.json({ photos: await photosOf(req.user.id), max: MAX_PHOTOS })));
+app.post('/api/photos', auth, upload.array('photos', MAX_PHOTOS), h(async (req, res) => {
+  if (!req.files || !req.files.length)
+    return res.status(400).json({ error: 'Choisis au moins une image (jpg/png/webp/gif, 5 Mo max chacune)' });
+  const r = await addPhotos(req, req.files);
+  if (r.error) return res.status(400).json(r);
+  res.status(201).json({ photos: await photosOf(req.user.id), added: r.added });
+}));
+app.post('/api/profile/photo', auth, upload.single('photo'), h(async (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Image requise (jpg/png/webp, 5 Mo max)' });
-  const r=addPhotos(req,[req.file]); if(r.error)return res.status(400).json(r);
-  res.json({ photo_url: r.added[0].url, photos: photosOf(req.user.id) });
-});
-app.put('/api/photos/:id/main',auth,(req,res)=>{
- const ph=db.prepare('SELECT * FROM photos WHERE id=? AND user_id=?').get(Number(req.params.id),req.user.id);
- if(!ph)return res.status(404).json({error:'Photo introuvable'});
- db.prepare('UPDATE photos SET is_main=0 WHERE user_id=?').run(req.user.id);
- db.prepare('UPDATE photos SET is_main=1 WHERE id=?').run(ph.id);
- db.prepare('UPDATE users SET photo_url=? WHERE id=?').run(ph.url,req.user.id);
- res.json({photos:photosOf(req.user.id),photo_url:ph.url});});
-app.delete('/api/photos/:id',auth,(req,res)=>{
- const ph=db.prepare('SELECT * FROM photos WHERE id=? AND user_id=?').get(Number(req.params.id),req.user.id);
- if(!ph)return res.status(404).json({error:'Photo introuvable'});
- db.prepare('DELETE FROM photos WHERE id=?').run(ph.id);
- if(ph.url.startsWith('/uploads/'))fs.unlink(path.join(__dirname,'public',ph.url),()=>{});
- if(ph.is_main){const nxt=db.prepare('SELECT * FROM photos WHERE user_id=? ORDER BY id ASC LIMIT 1').get(req.user.id);
-  if(nxt){db.prepare('UPDATE photos SET is_main=1 WHERE id=?').run(nxt.id);
-   db.prepare('UPDATE users SET photo_url=? WHERE id=?').run(nxt.url,req.user.id);}
-  else db.prepare("UPDATE users SET photo_url='' WHERE id=?").run(req.user.id);}
- res.json({photos:photosOf(req.user.id)});});
+  const r = await addPhotos(req, [req.file]);
+  if (r.error) return res.status(400).json(r);
+  res.json({ photo_url: r.added[0].url, photos: await photosOf(req.user.id) });
+}));
+app.put('/api/photos/:id/main', auth, h(async (req, res) => {
+  const ph = await one('SELECT * FROM photos WHERE id=? AND user_id=?', [Number(req.params.id), req.user.id]);
+  if (!ph) return res.status(404).json({ error: 'Photo introuvable' });
+  const url = ph.data ? '/api/photo/' + ph.id : ph.url;
+  await q('UPDATE photos SET is_main=0 WHERE user_id=?', [req.user.id]);
+  await q('UPDATE photos SET is_main=1 WHERE id=?', [ph.id]);
+  await q('UPDATE users SET photo_url=? WHERE id=?', [url, req.user.id]);
+  res.json({ photos: await photosOf(req.user.id), photo_url: url });
+}));
+app.delete('/api/photos/:id', auth, h(async (req, res) => {
+  const ph = await one('SELECT id,is_main FROM photos WHERE id=? AND user_id=?', [Number(req.params.id), req.user.id]);
+  if (!ph) return res.status(404).json({ error: 'Photo introuvable' });
+  await q('DELETE FROM photos WHERE id=?', [ph.id]);
+  if (Number(ph.is_main)) {
+    const nxt = await one('SELECT id,url,(data IS NOT NULL) AS has_data FROM photos WHERE user_id=? ORDER BY id ASC LIMIT 1', [req.user.id]);
+    if (nxt) {
+      await q('UPDATE photos SET is_main=1 WHERE id=?', [nxt.id]);
+      await q('UPDATE users SET photo_url=? WHERE id=?',
+        [(nxt.has_data === true || nxt.has_data === 1) ? '/api/photo/' + nxt.id : nxt.url, req.user.id]);
+    } else await q("UPDATE users SET photo_url='' WHERE id=?", [req.user.id]);
+  }
+  res.json({ photos: await photosOf(req.user.id) });
+}));
 
-app.use((err,req,res,next)=>{ if(err&&err.code==='LIMIT_FILE_SIZE')return res.status(400).json({error:'Photo trop lourde: 5 Mo max chacune'});
- if(err)return res.status(400).json({error:err.message}); next(); });
-app.get('/api/discover', auth, (req, res) => {
-  const rows = db.prepare(`SELECT * FROM users WHERE id<>?
+app.get('/api/discover', auth, h(async (req, res) => {
+  const rows = await q(`SELECT * FROM users WHERE id<>?
     AND id NOT IN (SELECT target_id FROM swipes WHERE user_id=?)
     AND id NOT IN (SELECT blocked_id FROM blocks WHERE user_id=?)
     AND id NOT IN (SELECT user_id FROM blocks WHERE blocked_id=?)
-    ORDER BY created_at DESC LIMIT 50`).all(req.user.id, req.user.id, req.user.id, req.user.id);
-  res.json({ profiles: rows.map(pub) });
-});
+    ORDER BY created_at DESC LIMIT 50`, [req.user.id, req.user.id, req.user.id, req.user.id]);
+  res.json({ profiles: await Promise.all(rows.map(pub)) });
+}));
 
-function matched(a, b) {
-  const x = db.prepare("SELECT 1 FROM swipes WHERE user_id=? AND target_id=? AND action IN ('like','super')").get(a, b);
-  const y = db.prepare("SELECT 1 FROM swipes WHERE user_id=? AND target_id=? AND action IN ('like','super')").get(b, a);
+async function matched(a, b) {
+  const x = await one("SELECT 1 AS ok FROM swipes WHERE user_id=? AND target_id=? AND action IN ('like','super')", [a, b]);
+  const y = await one("SELECT 1 AS ok FROM swipes WHERE user_id=? AND target_id=? AND action IN ('like','super')", [b, a]);
   return !!(x && y);
 }
-app.post('/api/swipe', auth, (req, res) => {
+app.post('/api/swipe', auth, h(async (req, res) => {
   const target = Number(req.body && req.body.target_id);
   const action = req.body && req.body.action;
   if (!['like', 'pass', 'super'].includes(action) || !target || target === req.user.id)
     return res.status(400).json({ error: 'Action invalide' });
-  if (!db.prepare('SELECT id FROM users WHERE id=?').get(target))
+  if (!await one('SELECT id FROM users WHERE id=?', [target]))
     return res.status(404).json({ error: 'Profil introuvable' });
-  db.prepare('INSERT OR REPLACE INTO swipes(user_id,target_id,action,created_at) VALUES(?,?,?,?)')
-    .run(req.user.id, target, action, Date.now());
-  res.json({ ok: true, match: action !== 'pass' && matched(req.user.id, target) });
-});
+  await q(USE_PG
+    ? `INSERT INTO swipes(user_id,target_id,action,created_at) VALUES(?,?,?,?)
+       ON CONFLICT(user_id,target_id) DO UPDATE SET action=EXCLUDED.action, created_at=EXCLUDED.created_at`
+    : 'INSERT OR REPLACE INTO swipes(user_id,target_id,action,created_at) VALUES(?,?,?,?)',
+    [req.user.id, target, action, Date.now()]);
+  res.json({ ok: true, match: action !== 'pass' && await matched(req.user.id, target) });
+}));
 
-app.get('/api/matches', auth, (req, res) => {
-  const rows = db.prepare(`SELECT u.* FROM users u
+app.get('/api/matches', auth, h(async (req, res) => {
+  const rows = await q(`SELECT u.* FROM users u
     JOIN swipes s1 ON s1.user_id=? AND s1.target_id=u.id AND s1.action IN ('like','super')
     JOIN swipes s2 ON s2.user_id=u.id AND s2.target_id=? AND s2.action IN ('like','super')
-    WHERE u.id NOT IN (SELECT blocked_id FROM blocks WHERE user_id=?)`).all(req.user.id, req.user.id, req.user.id);
-  const out = rows.map(u => {
-    const last = db.prepare(`SELECT * FROM messages WHERE (sender_id=? AND receiver_id=?) OR (sender_id=? AND receiver_id=?)
-      ORDER BY created_at DESC LIMIT 1`).get(req.user.id, u.id, u.id, req.user.id);
-    const unread = db.prepare('SELECT COUNT(*) c FROM messages WHERE sender_id=? AND receiver_id=? AND read_at=0')
-      .get(u.id, req.user.id).c;
-    return { ...pub(u), last_message: last ? last.body : null, unread: Number(unread) };
-  });
+    WHERE u.id NOT IN (SELECT blocked_id FROM blocks WHERE user_id=?)`,
+    [req.user.id, req.user.id, req.user.id]);
+  const out = [];
+  for (const u of rows) {
+    const last = await one(`SELECT * FROM messages WHERE (sender_id=? AND receiver_id=?) OR (sender_id=? AND receiver_id=?)
+      ORDER BY created_at DESC LIMIT 1`, [req.user.id, u.id, u.id, req.user.id]);
+    const unread = await one('SELECT COUNT(*) c FROM messages WHERE sender_id=? AND receiver_id=? AND read_at=0',
+      [u.id, req.user.id]);
+    out.push({ ...(await pub(u)), last_message: last ? last.body : null, unread: Number(unread.c) });
+  }
   res.json({ matches: out });
-});
+}));
 
-app.get('/api/likes', auth, (req, res) => {
-  const rows = db.prepare(`SELECT u.* FROM users u JOIN swipes s ON s.user_id=u.id AND s.target_id=?
+app.get('/api/likes', auth, h(async (req, res) => {
+  const rows = await q(`SELECT u.* FROM users u JOIN swipes s ON s.user_id=u.id AND s.target_id=?
     AND s.action IN ('like','super')
-    WHERE u.id NOT IN (SELECT target_id FROM swipes WHERE user_id=?)`).all(req.user.id, req.user.id);
+    WHERE u.id NOT IN (SELECT target_id FROM swipes WHERE user_id=?)`, [req.user.id, req.user.id]);
   if (!isPremium(req.user)) return res.json({ count: rows.length, locked: true, profiles: [] });
-  res.json({ count: rows.length, locked: false, profiles: rows.map(pub) });
-});
+  res.json({ count: rows.length, locked: false, profiles: await Promise.all(rows.map(pub)) });
+}));
 
-app.get('/api/messages/:id', auth, (req, res) => {
+app.get('/api/messages/:id', auth, h(async (req, res) => {
   const other = Number(req.params.id);
-  if (!matched(req.user.id, other)) return res.status(403).json({ error: 'Messagerie réservée aux matchs' });
-  db.prepare('UPDATE messages SET read_at=? WHERE sender_id=? AND receiver_id=? AND read_at=0')
-    .run(Date.now(), other, req.user.id);
-  const rows = db.prepare(`SELECT * FROM messages WHERE (sender_id=? AND receiver_id=?) OR (sender_id=? AND receiver_id=?)
-    ORDER BY created_at ASC LIMIT 500`).all(req.user.id, other, other, req.user.id);
-  res.json({ messages: rows.map(m => ({ id: m.id, from_me: m.sender_id === req.user.id, body: m.body, created_at: m.created_at })) });
-});
-app.post('/api/messages/:id', auth, (req, res) => {
+  if (!await matched(req.user.id, other)) return res.status(403).json({ error: 'Messagerie réservée aux matchs' });
+  await q('UPDATE messages SET read_at=? WHERE sender_id=? AND receiver_id=? AND read_at=0',
+    [Date.now(), other, req.user.id]);
+  const rows = await q(`SELECT * FROM messages WHERE (sender_id=? AND receiver_id=?) OR (sender_id=? AND receiver_id=?)
+    ORDER BY created_at ASC LIMIT 500`, [req.user.id, other, other, req.user.id]);
+  res.json({ messages: rows.map(m => ({ id: m.id, from_me: m.sender_id === req.user.id, body: m.body, created_at: Number(m.created_at) })) });
+}));
+app.post('/api/messages/:id', auth, h(async (req, res) => {
   const other = Number(req.params.id);
   const body = clean(req.body && req.body.body, 2000);
   if (!body) return res.status(400).json({ error: 'Message vide' });
-  if (!matched(req.user.id, other)) return res.status(403).json({ error: 'Messagerie réservée aux matchs' });
-  if (db.prepare('SELECT 1 FROM blocks WHERE (user_id=? AND blocked_id=?) OR (user_id=? AND blocked_id=?)')
-    .get(req.user.id, other, other, req.user.id)) return res.status(403).json({ error: 'Utilisateur bloqué' });
-  const r = db.prepare('INSERT INTO messages(sender_id,receiver_id,body,created_at) VALUES(?,?,?,?)')
-    .run(req.user.id, other, body, Date.now());
-  res.status(201).json({ id: Number(r.lastInsertRowid) });
-});
+  if (!await matched(req.user.id, other)) return res.status(403).json({ error: 'Messagerie réservée aux matchs' });
+  if (await one('SELECT 1 AS ok FROM blocks WHERE (user_id=? AND blocked_id=?) OR (user_id=? AND blocked_id=?)',
+    [req.user.id, other, other, req.user.id])) return res.status(403).json({ error: 'Utilisateur bloqué' });
+  const id = await insertId('INSERT INTO messages(sender_id,receiver_id,body,created_at) VALUES(?,?,?,?)',
+    [req.user.id, other, body, Date.now()]);
+  res.status(201).json({ id });
+}));
 
-app.post('/api/block', auth, (req, res) => {
+const ignore = USE_PG ? ' ON CONFLICT DO NOTHING' : '';
+app.post('/api/block', auth, h(async (req, res) => {
   const t = Number(req.body && req.body.target_id);
   if (!t) return res.status(400).json({ error: 'Cible invalide' });
-  db.prepare('INSERT OR IGNORE INTO blocks(user_id,blocked_id) VALUES(?,?)').run(req.user.id, t);
+  await q(`${USE_PG ? 'INSERT' : 'INSERT OR IGNORE'} INTO blocks(user_id,blocked_id) VALUES(?,?)${ignore}`,
+    [req.user.id, t]);
   res.json({ ok: true });
-});
-app.post('/api/report', auth, (req, res) => {
+}));
+app.post('/api/report', auth, h(async (req, res) => {
   const t = Number(req.body && req.body.target_id);
   if (!t) return res.status(400).json({ error: 'Cible invalide' });
-  db.prepare('INSERT INTO reports(reporter_id,reported_id,reason,created_at) VALUES(?,?,?,?)')
-    .run(req.user.id, t, clean(req.body.reason, 500), Date.now());
-  db.prepare('INSERT OR IGNORE INTO blocks(user_id,blocked_id) VALUES(?,?)').run(req.user.id, t);
+  await q('INSERT INTO reports(reporter_id,reported_id,reason,created_at) VALUES(?,?,?,?)',
+    [req.user.id, t, clean(req.body.reason, 500), Date.now()]);
+  await q(`${USE_PG ? 'INSERT' : 'INSERT OR IGNORE'} INTO blocks(user_id,blocked_id) VALUES(?,?)${ignore}`,
+    [req.user.id, t]);
   res.json({ ok: true });
-});
+}));
 
 const PLANS = { plus: { name: 'XGS Premium Plus', amount: 1499 }, gold: { name: 'XGS Premium Gold', amount: 2999 } };
 app.get('/api/plans', (req, res) => res.json({ payments_active: !!stripe,
   plans: Object.entries(PLANS).map(([id, p]) => ({ id, name: p.name, price_cad: p.amount / 100 })) }));
-app.post('/api/checkout', auth, async (req, res) => {
+app.post('/api/checkout', auth, h(async (req, res) => {
   const plan = req.body && req.body.plan;
   if (!PLANS[plan]) return res.status(400).json({ error: 'Plan invalide' });
   if (!stripe) return res.status(503).json({ error: 'Paiement pas encore activé. Aucun montant ne sera facturé.' });
@@ -291,6 +376,16 @@ app.post('/api/checkout', auth, async (req, res) => {
       success_url: BASE_URL + '/?payment=success', cancel_url: BASE_URL + '/?payment=cancelled' });
     res.json({ url: session.url });
   } catch (e) { res.status(502).json({ error: 'Erreur Stripe: ' + e.message }); }
+}));
+
+app.use((err, req, res, next) => {
+  if (err && err.code === 'LIMIT_FILE_SIZE')
+    return res.status(400).json({ error: 'Photo trop lourde: 5 Mo max chacune' });
+  if (err && req.path.startsWith('/api/')) {
+    console.error(err);
+    return res.status(500).json({ error: 'Erreur serveur, réessaie.' });
+  }
+  next(err);
 });
 
 app.get(['/terms', '/privacy'], (req, res) => res.sendFile(path.join(__dirname, 'public', req.path.slice(1) + '.html')));
@@ -298,4 +393,8 @@ app.get('*', (req, res) => {
   if (req.path.startsWith('/api/')) return res.status(404).json({ error: 'Introuvable' });
   res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
-app.listen(PORT, () => console.log(`XGS DATING on ${BASE_URL} (port ${PORT}), payments ${stripe ? 'ON' : 'OFF (no Stripe key)'}`));
+
+initDb()
+  .then(() => app.listen(PORT, () => console.log(
+    `XGS DATING on ${BASE_URL} (port ${PORT}), db ${USE_PG ? 'Postgres (persistent)' : 'SQLite (local dev only)'}, payments ${stripe ? 'ON' : 'OFF (no Stripe key)'}`)))
+  .catch(e => { console.error('DB init failed:', e.message); process.exit(1); });
