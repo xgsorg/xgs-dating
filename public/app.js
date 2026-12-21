@@ -70,14 +70,22 @@ $('#chat-form').onsubmit=async e=>{e.preventDefault();const v=$('#chat-input').v
  $('#chat-input').value='';openChat(chatWith,$('#chat-title').textContent);};
 
 async function loadPlans(){const d=await api('/api/plans');
- $('#plans').innerHTML=(d.payments_active?'':'<p>Paiement pas encore activé — aucun montant ne sera facturé pour le moment.</p>')
+ const myEmail=(me&&me.email)||'ton email de compte';
+ $('#plans').innerHTML=`<div class="card"><h3>💸 Paiement par Interac e-Transfer</h3>
+ <p>Envoie ton virement Interac à :<br><b>${esc(d.interac_email)}</b>
+ <button data-copy="${esc(d.interac_email)}">Copier</button></p>
+ <p>⚠️ Dans le <b>message du virement</b>, écris obligatoirement ton <b>email de compte</b>
+ et le <b>nom du plan</b> choisi, sinon on pourra pas activer ton Premium.</p>
+ <p>Dépôt automatique activé : aucune question de sécurité. Ton Premium est activé <b>dans les 24 h</b> après réception du paiement.</p></div>`
  +d.plans.map(p=>`<div class="plan"><h3>${esc(p.name)}</h3>
  <p><b>${p.price_cad.toFixed(2)} $ CAD</b> / 30 jours</p>
  <p>${p.id==='gold'?'Super Likes illimités, voir qui t\'a aimé, badge Gold, priorité dans Découvrir.':'Voir qui t\'a aimé, badge Plus, likes illimités.'}</p>
- <button class="gold" data-plan="${p.id}">Acheter</button></div>`).join('');
- document.querySelectorAll('[data-plan]').forEach(b=>b.onclick=async()=>{
-  try{const r=await api('/api/checkout',{method:'POST',body:JSON.stringify({plan:b.dataset.plan})});
-   location.href=r.url;}catch(err){alert(err.message);}});}
+ <p>Message à mettre dans ton virement Interac :<br>
+ <b>${esc(myEmail)} — ${esc(p.name)}</b>
+ <button data-copy="${esc(myEmail+' — '+p.name)}">Copier</button></p></div>`).join('');
+ document.querySelectorAll('[data-copy]').forEach(b=>b.onclick=async()=>{
+  try{await navigator.clipboard.writeText(b.dataset.copy);b.textContent='Copié ✅';}
+  catch(e){alert(b.dataset.copy);}});}
 
 async function loadProfile(){me=(await api('/api/me')).user;const f=$('#profile-form');
  for(const k of['name','age','city','interests','bio'])if(f[k])f[k].value=me[k]||'';

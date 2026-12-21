@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>XGS DATING — Admin</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header><img src="/assets/logo.jpg" alt=""><span>XGS DATING — Admin</span></header>
+<main>
+<div class="card">
+<h2>Activer un Premium (Interac reçu)</h2>
+<form id="activate-form">
+<label>Mot de passe admin
+<input type="password" name="password" required autocomplete="current-password"></label>
+<label>Email du compte de l'utilisateur
+<input type="email" name="email" required placeholder="email@exemple.com"></label>
+<label>Plan
+<select name="plan" style="width:100%;margin:6px 0;padding:11px;border-radius:10px;border:1px solid #554411;background:#000;color:#fff">
+<option value="plus">Premium Plus — 14,99 $ / 30 jours</option>
+<option value="gold">Premium Gold — 29,99 $ / 30 jours</option>
+</select></label>
+<button class="gold" type="submit">Activer 30 jours</button>
+</form>
+<p id="msg"></p>
+</div>
+</main>
+<script>
+document.getElementById('activate-form').onsubmit = async e => {
+  e.preventDefault();
+  const msg = document.getElementById('msg');
+  msg.textContent = 'Activation...';
+  const f = Object.fromEntries(new FormData(e.target));
+  try {
+    const r = await fetch('/api/admin/activate', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(f) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || 'Erreur');
+    msg.textContent = '✅ ' + d.email + ' — plan ' + d.plan +
+      ' actif jusqu\'au ' + new Date(d.premium_until).toLocaleDateString('fr-CA');
+    e.target.email.value = '';
+  } catch (err) { msg.textContent = '❌ ' + err.message; }
+};
+</script>
+</body>
+</html>

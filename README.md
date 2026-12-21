@@ -2,7 +2,8 @@
 
 Site de dating autonome : inscription/connexion, profils avec galerie de photos,
 découverte Like/Pass/Super Like, matchs mutuels, messagerie entre matchs,
-« Qui t'a aimé », Premium Plus 14,99 $ CAD et Gold 29,99 $ CAD via Stripe Checkout.
+« Qui t'a aimé », Premium Plus 14,99 $ CAD et Gold 29,99 $ CAD via Interac e-Transfer manuel
+(code Stripe conservé mais dormant).
 Node.js + Express. 18+ seulement.
 
 ## Base de données persistante (OBLIGATOIRE en production)
@@ -53,7 +54,13 @@ Une fois la demande EU.org approuvée :
 3. Mets `BASE_URL=https://xgsdating.eu.org` dans les variables Render.
 4. Attends la propagation DNS et le certificat HTTPS automatique de Render.
 
-## Stripe (paiements réels)
+## Paiement Interac (actif)
+Les utilisateurs envoient un virement Interac à Xgsorg2009@gmail.com avec leur
+email de compte + le nom du plan dans le message. Après réception, active le
+Premium (30 jours) sur `/admin.html` avec le mot de passe `ADMIN_PASSWORD`
+(variable d'environnement à définir en production).
+
+## Stripe (dormant, non utilisé)
 1. Crée un compte sur https://stripe.com (Canada), active-le avec tes infos bancaires.
 2. Dashboard Stripe → Developers → API keys : copie la **Secret key** (`sk_live_...`,
    ou `sk_test_...` pour tester avec la carte 4242 4242 4242 4242).
@@ -68,7 +75,7 @@ Une fois la demande EU.org approuvée :
 
 ## Variables d'environnement
 Voir `.env.example` : `DATABASE_URL` (Postgres Neon — obligatoire en production),
-PORT, BASE_URL, STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_PLUS,
+PORT, BASE_URL, ADMIN_PASSWORD, STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_PLUS,
 STRIPE_PRICE_GOLD. `DB_PATH` seulement pour le repli SQLite local.
 
 ## Sécurité / modération

@@ -147,8 +147,8 @@ async function pub(u) {
 }
 const clean = (v, n) => String(v == null ? '' : v).trim().slice(0, n);
 
-app.get('/api/health', (req, res) => res.json({ ok: true, name: 'XGS DATING', payments: !!stripe,
-  db: USE_PG ? 'postgres' : 'sqlite', persistent: USE_PG }));
+app.get('/api/health', (req, res) => res.json({ ok: true, name: 'XGS DATING', payments: true,
+  payment_method: 'interac', db: USE_PG ? 'postgres' : 'sqlite', persistent: USE_PG }));
 
 app.post('/api/register', h(async (req, res) => {
   const { email, password, name, age, city, bio, interests, photo_url, adult } = req.body || {};
@@ -360,8 +360,39 @@ app.post('/api/report', auth, h(async (req, res) => {
 }));
 
 const PLANS = { plus: { name: 'XGS Premium Plus', amount: 1499 }, gold: { name: 'XGS Premium Gold', amount: 2999 } };
-app.get('/api/plans', (req, res) => res.json({ payments_active: !!stripe,
+const INTERAC_EMAIL = 'Xgsorg2009@gmail.com';
+app.get('/api/plans', (req, res) => res.json({ payments_active: true, payment_method: 'interac',
+  interac_email: INTERAC_EMAIL,
   plans: Object.entries(PLANS).map(([id, p]) => ({ id, name: p.name, price_cad: p.amount / 100 })) }));
+
+// Manual Interac e-Transfer activation: owner checks receipt, then activates
+// here (or via /admin.html). Protected by ADMIN_PASSWORD env var.
+const adminFails = new Map(); // ip -> {count, until}
+app.post('/api/admin/activate', h(async (req, res) => {
+  if (!process.env.ADMIN_PASSWORD)
+    return res.status(503).json({ error: 'Admin pas configuré (ADMIN_PASSWORD manquant)' });
+  const ip = req.ip || 'unknown';
+  const rec = adminFails.get(ip);
+  if (rec && rec.until > Date.now())
+    return res.status(429).json({ error: 'Trop de tentatives, réessaie plus tard' });
+  const given = crypto.createHash('sha256').update(String((req.body || {}).password || '')).digest();
+  const expected = crypto.createHash('sha256').update(process.env.ADMIN_PASSWORD).digest();
+  if (!crypto.timingSafeEqual(given, expected)) {
+    const count = (rec && rec.last > Date.now() - 15 * 60 * 1000 ? rec.count : 0) + 1;
+    adminFails.set(ip, { count, last: Date.now(),
+      until: count >= 10 ? Date.now() + 15 * 60 * 1000 : 0 });
+    return res.status(401).json({ error: 'Mot de passe admin invalide' });
+  }
+  adminFails.delete(ip);
+  const plan = (req.body || {}).plan;
+  if (!PLANS[plan]) return res.status(400).json({ error: 'Plan invalide (plus ou gold)' });
+  const em = clean((req.body || {}).email, 200).toLowerCase();
+  const u = await one('SELECT * FROM users WHERE email=?', [em]);
+  if (!u) return res.status(404).json({ error: 'Aucun compte avec cet email' });
+  const until = Math.max(Date.now(), Number(u.premium_until) || 0) + 30 * 24 * 3600 * 1000;
+  await q('UPDATE users SET plan=?, premium_until=? WHERE id=?', [plan, until, u.id]);
+  res.json({ ok: true, email: em, plan, premium_until: new Date(until).toISOString() });
+}));
 app.post('/api/checkout', auth, h(async (req, res) => {
   const plan = req.body && req.body.plan;
   if (!PLANS[plan]) return res.status(400).json({ error: 'Plan invalide' });
@@ -397,5 +428,5 @@ app.get('*', (req, res) => {
 
 initDb()
   .then(() => app.listen(PORT, () => console.log(
-    `XGS DATING on ${BASE_URL} (port ${PORT}), db ${USE_PG ? 'Postgres (persistent)' : 'SQLite (local dev only)'}, payments ${stripe ? 'ON' : 'OFF (no Stripe key)'}`)))
+    `XGS DATING on ${BASE_URL} (port ${PORT}), db ${USE_PG ? 'Postgres (persistent)' : 'SQLite (local dev only)'}, payments Interac manual${process.env.ADMIN_PASSWORD ? '' : ' (ADMIN_PASSWORD not set!)'}`)))
   .catch(e => { console.error('DB init failed:', e.message); process.exit(1); });
