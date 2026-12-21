@@ -25,7 +25,9 @@
 <input name="city" placeholder="Ville">
 <input name="interests" placeholder="Intérêts (musique, sport...)">
 <textarea name="bio" placeholder="Ta bio"></textarea>
-<input name="photo_url" placeholder="URL de photo (optionnel)">
+<label class="upload-box">📸 Ajoute tes photos de profil (tu peux en choisir plusieurs)
+<input id="register-photos" type="file" name="photos" accept="image/*" multiple></label>
+<p class="hint">La première photo devient ta photo principale. Tu pourras en ajouter d'autres à tout moment dans Profil.</p>
 <label class="check"><input type="checkbox" name="adult" required> Je confirme avoir 18 ans ou plus et j'accepte les <a href="/terms">conditions</a> et la <a href="/privacy">confidentialité</a>.</label>
 <button class="gold">Créer mon compte</button></form>
 <p id="auth-error" class="err"></p></div>
@@ -45,12 +47,16 @@
 <button class="gold">Envoyer</button></form></div></div>
 <div id="view-premium" class="view" hidden><h2>Premium</h2><div id="plans"></div></div>
 <div id="view-profile" class="view" hidden><h2>Mon profil</h2>
+<div class="card gallery-box"><h3>📸 Mes photos</h3>
+<p class="hint">Ajoute jusqu'à 10 photos. Touche « Principale » pour choisir ta photo de profil.</p>
+<div id="gallery" class="gallery"></div>
+<form id="photo-form"><label class="upload-box">➕ Ajouter des photos
+<input type="file" name="photos" accept="image/*" multiple required></label>
+<button class="gold">Téléverser mes photos</button></form><p id="photo-msg"></p></div>
 <form id="profile-form"><input name="name" placeholder="Nom"><input name="age" type="number" min="18">
 <input name="city" placeholder="Ville"><input name="interests" placeholder="Intérêts">
-<textarea name="bio" placeholder="Bio"></textarea><input name="photo_url" placeholder="URL photo">
-<button class="gold">Enregistrer</button></form>
-<form id="photo-form"><label>Ou téléverse une photo : <input type="file" name="photo" accept="image/*"></label>
-<button class="gold">Téléverser</button></form><p id="profile-msg"></p></div>
+<textarea name="bio" placeholder="Bio"></textarea>
+<button class="gold">Enregistrer</button></form><p id="profile-msg"></p></div>
 </section></main>
 <footer>XGS DATING — 18+ seulement · <a href="/terms">Conditions</a> · <a href="/privacy">Confidentialité</a></footer>
 <script src="/app.js"></script></body></html>

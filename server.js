@@ -25,10 +25,14 @@ CREATE TABLE IF NOT EXISTS swipes(user_id INTEGER NOT NULL, target_id INTEGER NO
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY AUTOINCREMENT, sender_id INTEGER NOT NULL,
  receiver_id INTEGER NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL, read_at INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS blocks(user_id INTEGER NOT NULL, blocked_id INTEGER NOT NULL, PRIMARY KEY(user_id,blocked_id));
+CREATE TABLE IF NOT EXISTS photos(id INTEGER PRIMARY KEY AUTOINCREMENT,
+ user_id INTEGER NOT NULL, url TEXT NOT NULL, is_main INTEGER DEFAULT 0, created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS reports(id INTEGER PRIMARY KEY AUTOINCREMENT, reporter_id INTEGER NOT NULL,
  reported_id INTEGER NOT NULL, reason TEXT DEFAULT '', created_at INTEGER NOT NULL);
 `);
 
+db.prepare(`INSERT INTO photos(user_id,url,is_main,created_at) SELECT id,photo_url,1,created_at FROM users
+ WHERE photo_url LIKE '/uploads/%' AND id NOT IN (SELECT user_id FROM photos)`).run();
 const app = express();
 // Stripe webhook needs raw body - register before json parser
 let stripe = null;
@@ -82,8 +86,11 @@ function auth(req, res, next) {
   next();
 }
 const isPremium = u => u.premium_until > Date.now() && u.plan !== 'free';
-const pub = u => ({ id: u.id, name: u.name, age: u.age, city: u.city, bio: u.bio,
-  interests: u.interests, photo_url: u.photo_url, plan: isPremium(u) ? u.plan : 'free' });
+const photosOf = uid => db.prepare('SELECT id,url,is_main FROM photos WHERE user_id=? ORDER BY is_main DESC,id ASC').all(uid)
+  .map(p=>({id:p.id,url:p.url,is_main:!!p.is_main}));
+const pub = u => { const photos=photosOf(u.id); const main=photos.find(p=>p.is_main)||photos[0];
+ return { id: u.id, name: u.name, age: u.age, city: u.city, bio: u.bio, interests: u.interests,
+  photo_url: main?main.url:u.photo_url, photos, plan: isPremium(u) ? u.plan : 'free' }; };
 const clean = (v, n) => String(v == null ? '' : v).trim().slice(0, n);
 
 app.get('/api/health', (req, res) => res.json({ ok: true, name: 'XGS DATING', payments: !!stripe }));
@@ -139,13 +146,48 @@ const upload = multer({ storage: multer.diskStorage({
     (path.extname(file.originalname).toLowerCase().match(/^\.(jpg|jpeg|png|webp|gif)$/) ? path.extname(file.originalname).toLowerCase() : '.jpg'))
 }), limits: { fileSize: 5 * 1024 * 1024 },
   fileFilter: (req, file, cb) => cb(null, /^image\/(jpeg|png|webp|gif)$/.test(file.mimetype)) });
+const MAX_PHOTOS=10;
+function addPhotos(req,files){
+ const cur=db.prepare('SELECT COUNT(*) c FROM photos WHERE user_id=?').get(req.user.id).c;
+ if(cur+files.length>MAX_PHOTOS){files.forEach(f=>fs.unlink(f.path,()=>{}));
+  return {error:`Maximum ${MAX_PHOTOS} photos. Tu en as déjà ${cur}.`};}
+ const added=[];
+ for(const f of files){const url='/uploads/'+f.filename;const isMain=cur===0&&added.length===0?1:0;
+  const r=db.prepare('INSERT INTO photos(user_id,url,is_main,created_at) VALUES(?,?,?,?)').run(req.user.id,url,isMain,Date.now());
+  if(isMain)db.prepare('UPDATE users SET photo_url=? WHERE id=?').run(url,req.user.id);
+  added.push({id:Number(r.lastInsertRowid),url,is_main:!!isMain});}
+ return {added};
+}
+app.get('/api/photos',auth,(req,res)=>res.json({photos:photosOf(req.user.id),max:MAX_PHOTOS}));
+app.post('/api/photos',auth,upload.array('photos',MAX_PHOTOS),(req,res)=>{
+ if(!req.files||!req.files.length)return res.status(400).json({error:'Choisis au moins une image (jpg/png/webp/gif, 5 Mo max chacune)'});
+ const r=addPhotos(req,req.files); if(r.error)return res.status(400).json(r);
+ res.status(201).json({photos:photosOf(req.user.id),added:r.added});});
 app.post('/api/profile/photo', auth, upload.single('photo'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'Image requise (jpg/png/webp, 5 Mo max)' });
-  const url = '/uploads/' + req.file.filename;
-  db.prepare('UPDATE users SET photo_url=? WHERE id=?').run(url, req.user.id);
-  res.json({ photo_url: url });
+  const r=addPhotos(req,[req.file]); if(r.error)return res.status(400).json(r);
+  res.json({ photo_url: r.added[0].url, photos: photosOf(req.user.id) });
 });
+app.put('/api/photos/:id/main',auth,(req,res)=>{
+ const ph=db.prepare('SELECT * FROM photos WHERE id=? AND user_id=?').get(Number(req.params.id),req.user.id);
+ if(!ph)return res.status(404).json({error:'Photo introuvable'});
+ db.prepare('UPDATE photos SET is_main=0 WHERE user_id=?').run(req.user.id);
+ db.prepare('UPDATE photos SET is_main=1 WHERE id=?').run(ph.id);
+ db.prepare('UPDATE users SET photo_url=? WHERE id=?').run(ph.url,req.user.id);
+ res.json({photos:photosOf(req.user.id),photo_url:ph.url});});
+app.delete('/api/photos/:id',auth,(req,res)=>{
+ const ph=db.prepare('SELECT * FROM photos WHERE id=? AND user_id=?').get(Number(req.params.id),req.user.id);
+ if(!ph)return res.status(404).json({error:'Photo introuvable'});
+ db.prepare('DELETE FROM photos WHERE id=?').run(ph.id);
+ if(ph.url.startsWith('/uploads/'))fs.unlink(path.join(__dirname,'public',ph.url),()=>{});
+ if(ph.is_main){const nxt=db.prepare('SELECT * FROM photos WHERE user_id=? ORDER BY id ASC LIMIT 1').get(req.user.id);
+  if(nxt){db.prepare('UPDATE photos SET is_main=1 WHERE id=?').run(nxt.id);
+   db.prepare('UPDATE users SET photo_url=? WHERE id=?').run(nxt.url,req.user.id);}
+  else db.prepare("UPDATE users SET photo_url='' WHERE id=?").run(req.user.id);}
+ res.json({photos:photosOf(req.user.id)});});
 
+app.use((err,req,res,next)=>{ if(err&&err.code==='LIMIT_FILE_SIZE')return res.status(400).json({error:'Photo trop lourde: 5 Mo max chacune'});
+ if(err)return res.status(400).json({error:err.message}); next(); });
 app.get('/api/discover', auth, (req, res) => {
   const rows = db.prepare(`SELECT * FROM users WHERE id<>?
     AND id NOT IN (SELECT target_id FROM swipes WHERE user_id=?)
