@@ -15,7 +15,12 @@ $('#login-form').onsubmit=async e=>{e.preventDefault();const f=new FormData(e.ta
  catch(err){$('#auth-error').textContent=err.message;}};
 $('#register-form').onsubmit=async e=>{e.preventDefault();const f=Object.fromEntries(new FormData(e.target));
  f.age=Number(f.age);f.adult=f.adult==='on';
- try{me=(await api('/api/register',{method:'POST',body:JSON.stringify(f)})).user;showApp();}
+ try{me=(await api('/api/register',{method:'POST',body:JSON.stringify(f)})).user;
+  const files=$('#register-photos').files;
+  if(files.length){const fd=new FormData();for(const file of files)fd.append('photos',file);
+   await fetch('/api/photos',{method:'POST',body:fd}).catch(()=>{});}
+  showApp();if(!files.length){document.querySelector('[data-tab="profile"]').click();
+   $('#photo-msg').textContent='Ajoute ta première photo de profil ici 👇';}}
  catch(err){$('#auth-error').textContent=err.message;}};
 $('#logout').onclick=async()=>{await api('/api/logout',{method:'POST'}).catch(()=>{});location.reload();};
 
@@ -27,12 +32,16 @@ document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{
 async function loadDiscover(){const d=await api('/api/discover');queue=d.profiles;renderCard();}
 function renderCard(){const a=$('#card-area');const u=queue[0];
  if(!u){a.innerHTML='<p>Plus de profils pour le moment. Reviens bientôt !</p>';return;}
- a.innerHTML=`<div class="profile-card"><img src="${esc(photo(u))}" alt="">
+ const pics=(u.photos&&u.photos.length)?u.photos.map(x=>x.url):[photo(u)];
+ a.innerHTML=`<div class="profile-card"><img id="card-main" src="${esc(pics[0])}" alt="">
+ ${pics.length>1?'<div class="thumbs">'+pics.map((x,i)=>`<img src="${esc(x)}" data-pic="${esc(x)}" class="${i===0?'on':''}">`).join('')+'</div>':''}
  <div class="info"><h2>${esc(u.name)}, ${u.age} ${u.plan!=='free'?'<span class="badge">'+esc(u.plan.toUpperCase())+'</span>':''}</h2>
  <p>${esc(u.city)}</p><p>${esc(u.bio)}</p><p>${esc(u.interests)}</p></div>
  <div class="actions"><button id="pass">✕ Pass</button><button id="super">★ Super Like</button>
  <button id="like">♥ Like</button></div>
  <div class="actions"><button id="block">Bloquer</button><button id="report">Signaler</button></div></div>`;
+ a.querySelectorAll('[data-pic]').forEach(t=>t.onclick=()=>{$('#card-main').src=t.dataset.pic;
+  a.querySelectorAll('[data-pic]').forEach(x=>x.classList.toggle('on',x===t));});
  const swipe=async action=>{const r=await api('/api/swipe',{method:'POST',
    body:JSON.stringify({target_id:u.id,action})});queue.shift();
    if(r.match)alert("C'est un match avec "+u.name+" ! Va dans Matchs pour discuter.");renderCard();};
@@ -71,13 +80,27 @@ async function loadPlans(){const d=await api('/api/plans');
    location.href=r.url;}catch(err){alert(err.message);}});}
 
 async function loadProfile(){me=(await api('/api/me')).user;const f=$('#profile-form');
- for(const k of['name','age','city','interests','bio','photo_url'])if(f[k])f[k].value=me[k]||'';}
+ for(const k of['name','age','city','interests','bio'])if(f[k])f[k].value=me[k]||'';
+ renderGallery(me.photos||[]);}
+function renderGallery(photos){const g=$('#gallery');
+ g.innerHTML=photos.length?photos.map(ph=>`<figure class="${ph.is_main?'main':''}">
+  <img src="${esc(ph.url)}" alt=""><figcaption>
+  <button data-main="${ph.id}">${ph.is_main?'⭐ Principale':'Principale'}</button>
+  <button data-del="${ph.id}">Supprimer</button></figcaption></figure>`).join('')
+ :'<p>Aucune photo encore. Ajoute ta première photo ci-dessous 👇</p>';
+ g.querySelectorAll('[data-main]').forEach(b=>b.onclick=async()=>{
+  const d=await api('/api/photos/'+b.dataset.main+'/main',{method:'PUT'});renderGallery(d.photos);
+  $('#photo-msg').textContent='Photo principale changée.';});
+ g.querySelectorAll('[data-del]').forEach(b=>b.onclick=async()=>{if(!confirm('Supprimer cette photo ?'))return;
+  const d=await api('/api/photos/'+b.dataset.del,{method:'DELETE'});renderGallery(d.photos);});}
 $('#profile-form').onsubmit=async e=>{e.preventDefault();const f=Object.fromEntries(new FormData(e.target));
  f.age=Number(f.age);try{await api('/api/profile',{method:'PUT',body:JSON.stringify(f)});
  $('#profile-msg').textContent='Profil enregistré.';}catch(err){$('#profile-msg').textContent=err.message;}};
-$('#photo-form').onsubmit=async e=>{e.preventDefault();
- const r=await fetch('/api/profile/photo',{method:'POST',body:new FormData(e.target)});
- const d=await r.json();$('#profile-msg').textContent=r.ok?'Photo téléversée.':(d.error||'Erreur');};
+$('#photo-form').onsubmit=async e=>{e.preventDefault();$('#photo-msg').textContent='Téléversement...';
+ const r=await fetch('/api/photos',{method:'POST',body:new FormData(e.target)});
+ const d=await r.json().catch(()=>({}));
+ if(r.ok){renderGallery(d.photos);e.target.reset();$('#photo-msg').textContent='Photos ajoutées ✅';}
+ else $('#photo-msg').textContent=d.error||'Erreur';};
 
 if(new URLSearchParams(location.search).get('payment')==='success')
  alert('Paiement reçu ! Ton Premium s\'active dans quelques instants.');
