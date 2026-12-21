@@ -15,12 +15,13 @@ const BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\
 // Photos are stored IN the database (photos.data) and served at /api/photo/:id,
 // so they survive redeploys too.
 // ---------------------------------------------------------------------------
-const USE_PG = !!process.env.DATABASE_URL;
+const DB_URL = process.env.XGS_DATABASE_URL || process.env.DATABASE_URL;
+const USE_PG = !!DB_URL;
 let pool = null, sqlite = null;
 if (USE_PG) {
   const { Pool, types } = require('pg');
   types.setTypeParser(20, v => parseInt(v, 10)); // int8 -> number (timestamps)
-  const url = process.env.DATABASE_URL;
+  const url = DB_URL;
   pool = new Pool({
     connectionString: url,
     ssl: /sslmode=require|neon\.tech|railway|render\.com|supabase/.test(url)
