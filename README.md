@@ -2,7 +2,10 @@
 
 Site de dating autonome : inscription/connexion, profils avec galerie de photos,
 découverte Like/Pass/Super Like, matchs mutuels, messagerie entre matchs,
-« Qui t'a aimé », Premium Plus 14,99 $ CAD et Gold 29,99 $ CAD via Interac e-Transfer manuel
+« Qui t'a aimé », Premium Plus 14,99 $ CAD et Gold 29,99 $ CAD, Boost Profil
+(24 h 6,99 $ / 3 jours 14,99 $ / 7 jours 24,99 $, taxes incluses, profil en
+premier dans Découvrir) via Interac e-Transfer manuel, badge ✓ Vérifié gratuit
+(selfie de vérification privé, approuvé par l'admin, supprimé après décision)
 (code Stripe conservé mais dormant).
 Node.js + Express. 18+ seulement.
 
@@ -59,6 +62,23 @@ Les utilisateurs envoient un virement Interac à Xgsorg2009@gmail.com avec leur
 email de compte + le nom du plan dans le message. Après réception, active le
 Premium (30 jours) sur `/admin.html` avec le mot de passe `ADMIN_PASSWORD`
 (variable d'environnement à définir en production).
+
+## Boost Profil + badge vérifié
+- **Boost** (onglet Premium) : l'utilisateur choisit un pack (24 h 6,99 $ /
+  3 jours 14,99 $ / 7 jours 24,99 $, taxes incluses) → demande en attente +
+  instructions Interac (message = email + nom du pack). Sur `/admin.html`,
+  « Charger les demandes » → « Paiement reçu — activer » (ou activation
+  manuelle par email). Profil boosté = premier dans Découvrir + badge 🚀.
+  Les durées s'additionnent si un Boost est déjà actif.
+- **Badge ✓ Vérifié** (gratuit, onglet Profil) : code pose `XGS-XXXX` à écrire
+  sur papier, selfie privé comparé à la photo de profil par l'admin sur
+  `/admin.html` (approuver/refuser). Selfie jamais public, supprimé après la
+  décision ; refus = nouveau code pour réessayer.
+- Migration DB additive et sûre au démarrage (colonnes `boost_until`,
+  `verified`, `verified_at`, `verification_code` + tables `boost_requests`,
+  `verification_requests`), Postgres et SQLite. Aucune nouvelle variable
+  d'environnement.
+- Tests : `npm test` (Boost, vérification, migration depuis l'ancien schéma).
 
 ## Stripe (dormant, non utilisé)
 1. Crée un compte sur https://stripe.com (Canada), active-le avec tes infos bancaires.

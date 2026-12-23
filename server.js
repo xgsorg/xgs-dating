@@ -55,7 +55,9 @@ async function initDb() {
       id ${ID}, email TEXT UNIQUE NOT NULL, pass_hash TEXT NOT NULL,
       name TEXT NOT NULL, age INTEGER NOT NULL, city TEXT DEFAULT '', bio TEXT DEFAULT '',
       interests TEXT DEFAULT '', photo_url TEXT DEFAULT '', plan TEXT DEFAULT 'free',
-      premium_until ${BIG} DEFAULT 0, created_at ${BIG} NOT NULL)`,
+      premium_until ${BIG} DEFAULT 0, boost_until ${BIG} DEFAULT 0,
+      verified INTEGER DEFAULT 0, verified_at ${BIG} DEFAULT 0,
+      verification_code TEXT DEFAULT '', created_at ${BIG} NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires ${BIG} NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS swipes(user_id INTEGER NOT NULL, target_id INTEGER NOT NULL, action TEXT NOT NULL,
       created_at ${BIG} NOT NULL, PRIMARY KEY(user_id,target_id))`,
@@ -67,11 +69,27 @@ async function initDb() {
       is_main INTEGER DEFAULT 0, created_at ${BIG} NOT NULL)`,
     `CREATE TABLE IF NOT EXISTS reports(id ${ID}, reporter_id INTEGER NOT NULL,
       reported_id INTEGER NOT NULL, reason TEXT DEFAULT '', created_at ${BIG} NOT NULL)`,
+    // Paid profile boost: user requests + pays by Interac, admin activates.
+    `CREATE TABLE IF NOT EXISTS boost_requests(id ${ID}, user_id INTEGER NOT NULL,
+      pack TEXT NOT NULL, amount_cents INTEGER NOT NULL, status TEXT DEFAULT 'pending',
+      created_at ${BIG} NOT NULL, decided_at ${BIG} DEFAULT 0)`,
+    // Photo verification: selfie stored here only (never in public photos),
+    // served solely to the admin; blob purged once decided.
+    `CREATE TABLE IF NOT EXISTS verification_requests(id ${ID}, user_id INTEGER NOT NULL,
+      data ${BLOB}, mime TEXT DEFAULT '', code TEXT DEFAULT '',
+      status TEXT DEFAULT 'pending', created_at ${BIG} NOT NULL, decided_at ${BIG} DEFAULT 0)`,
   ];
   for (const s of stmts) await q(s);
   // Migrate older photos tables that predate in-DB storage.
   for (const col of [`data ${BLOB}`, `mime TEXT DEFAULT ''`]) {
     try { await q(`ALTER TABLE photos ADD COLUMN ${USE_PG ? 'IF NOT EXISTS ' : ''}${col}`); } catch (e) { /* already there */ }
+  }
+  // Safe additive migration for boost + verified badge on existing users
+  // tables (Postgres prod / older SQLite). Defaults keep old rows valid;
+  // nothing is dropped or rewritten.
+  for (const col of [`boost_until ${BIG} DEFAULT 0`, `verified INTEGER DEFAULT 0`,
+    `verified_at ${BIG} DEFAULT 0`, `verification_code TEXT DEFAULT ''`]) {
+    try { await q(`ALTER TABLE users ADD COLUMN ${USE_PG ? 'IF NOT EXISTS ' : ''}${col}`); } catch (e) { /* already there */ }
   }
   // Legacy: photo_url pointing at an old /uploads file becomes a gallery row.
   await q(`INSERT INTO photos(user_id,url,is_main,created_at) SELECT id,photo_url,1,created_at FROM users
@@ -133,6 +151,8 @@ const auth = h(async (req, res, next) => {
   next();
 });
 const isPremium = u => Number(u.premium_until) > Date.now() && u.plan !== 'free';
+const isBoosted = u => Number(u.boost_until) > Date.now();
+const isVerified = u => Number(u.verified) === 1;
 async function photosOf(uid) {
   const rows = await q(`SELECT id,url,is_main,(data IS NOT NULL) AS has_data FROM photos
     WHERE user_id=? ORDER BY is_main DESC,id ASC`, [uid]);
@@ -143,7 +163,8 @@ async function pub(u) {
   const photos = await photosOf(u.id);
   const main = photos.find(p => p.is_main) || photos[0];
   return { id: u.id, name: u.name, age: u.age, city: u.city, bio: u.bio, interests: u.interests,
-    photo_url: main ? main.url : u.photo_url, photos, plan: isPremium(u) ? u.plan : 'free' };
+    photo_url: main ? main.url : u.photo_url, photos, plan: isPremium(u) ? u.plan : 'free',
+    boosted: isBoosted(u), verified: isVerified(u) };
 }
 const clean = (v, n) => String(v == null ? '' : v).trim().slice(0, n);
 
@@ -165,7 +186,7 @@ app.post('/api/register', h(async (req, res) => {
     VALUES(?,?,?,?,?,?,?,?,?)`, [em, hashPass(String(password)), clean(name, 60), a,
     clean(city, 80), clean(bio, 500), clean(interests, 300), clean(photo_url, 500), Date.now()]);
   await makeSession(res, id);
-  res.status(201).json({ user: await pub(await one('SELECT * FROM users WHERE id=?', [id])) });
+  res.status(201).json({ user: await pubSelf(await one('SELECT * FROM users WHERE id=?', [id])) });
 }));
 
 app.post('/api/login', h(async (req, res) => {
@@ -174,7 +195,7 @@ app.post('/api/login', h(async (req, res) => {
   if (!u || !verifyPass(String((req.body || {}).password || ''), u.pass_hash))
     return res.status(401).json({ error: 'Email ou mot de passe incorrect' });
   await makeSession(res, u.id);
-  res.json({ user: await pub(u) });
+  res.json({ user: await pubSelf(u) });
 }));
 app.post('/api/logout', auth, h(async (req, res) => {
   const m = /(?:^|;\s*)xgs_session=([a-f0-9]+)/.exec(req.headers.cookie || '');
@@ -183,8 +204,13 @@ app.post('/api/logout', auth, h(async (req, res) => {
   res.setHeader('Set-Cookie', 'xgs_session=; HttpOnly; Path=/; Max-Age=0');
   res.json({ ok: true });
 }));
+async function pubSelf(u) {
+  return { ...(await pub(u)), email: u.email,
+    premium_until: Number(u.premium_until) || 0,
+    boost_until: Number(u.boost_until) || 0 };
+}
 app.get('/api/me', auth, h(async (req, res) =>
-  res.json({ user: { ...(await pub(req.user)), email: req.user.email } })));
+  res.json({ user: await pubSelf(req.user) })));
 
 app.put('/api/profile', auth, h(async (req, res) => {
   const { name, age, city, bio, interests, photo_url } = req.body || {};
@@ -271,7 +297,10 @@ app.get('/api/discover', auth, h(async (req, res) => {
     AND id NOT IN (SELECT target_id FROM swipes WHERE user_id=?)
     AND id NOT IN (SELECT blocked_id FROM blocks WHERE user_id=?)
     AND id NOT IN (SELECT user_id FROM blocks WHERE blocked_id=?)
-    ORDER BY created_at DESC LIMIT 50`, [req.user.id, req.user.id, req.user.id, req.user.id]);
+    ORDER BY CASE WHEN boost_until>? THEN 0 ELSE 1 END,
+      CASE WHEN plan='gold' AND premium_until>? THEN 0 ELSE 1 END,
+      created_at DESC LIMIT 50`,
+    [req.user.id, req.user.id, req.user.id, req.user.id, Date.now(), Date.now()]);
   res.json({ profiles: await Promise.all(rows.map(pub)) });
 }));
 
@@ -360,30 +389,121 @@ app.post('/api/report', auth, h(async (req, res) => {
 }));
 
 const PLANS = { plus: { name: 'XGS Premium Plus', amount: 1499 }, gold: { name: 'XGS Premium Gold', amount: 2999 } };
+// Boost profil payant (Interac manuel, comme Premium). Prix taxes incluses,
+// équilibrés vs Premium 14,99 $/29,99 $ par 30 jours.
+const BOOSTS = {
+  boost24: { name: 'Boost Profil 24 h', amount: 699, hours: 24 },
+  boost3d: { name: 'Boost Profil 3 jours', amount: 1499, hours: 72 },
+  boost7d: { name: 'Boost Profil 7 jours', amount: 2499, hours: 168 },
+};
 const INTERAC_EMAIL = 'Xgsorg2009@gmail.com';
+const boostList = () => Object.entries(BOOSTS).map(([id, b]) =>
+  ({ id, name: b.name, price_cad: b.amount / 100, hours: b.hours, taxes_included: true }));
 app.get('/api/plans', (req, res) => res.json({ payments_active: true, payment_method: 'interac',
-  interac_email: INTERAC_EMAIL,
-  plans: Object.entries(PLANS).map(([id, p]) => ({ id, name: p.name, price_cad: p.amount / 100 })) }));
+  interac_email: INTERAC_EMAIL, taxes_included: true,
+  plans: Object.entries(PLANS).map(([id, p]) => ({ id, name: p.name, price_cad: p.amount / 100, taxes_included: true })),
+  boosts: boostList(), verification: { price_cad: 0, taxes_included: true } }));
+
+// --- Boost profil -----------------------------------------------------------
+// Flow: user picks a pack -> pending request + Interac instructions (email +
+// message to write) -> owner confirms receipt -> admin activates (pending
+// list or by email). Boosted profiles rank first in Découvrir.
+async function boostState(u) {
+  const pending = await one(
+    "SELECT * FROM boost_requests WHERE user_id=? AND status='pending' ORDER BY id DESC LIMIT 1", [u.id]);
+  return { boosted: isBoosted(u), boost_until: Number(u.boost_until) || 0,
+    boosts: boostList(), interac_email: INTERAC_EMAIL,
+    pending: pending ? { id: pending.id, pack: pending.pack,
+      name: BOOSTS[pending.pack] ? BOOSTS[pending.pack].name : pending.pack,
+      price_cad: Number(pending.amount_cents) / 100,
+      created_at: Number(pending.created_at) } : null };
+}
+app.get('/api/boost', auth, h(async (req, res) => res.json(await boostState(req.user))));
+app.post('/api/boost/request', auth, h(async (req, res) => {
+  const pack = req.body && req.body.pack;
+  if (!BOOSTS[pack]) return res.status(400).json({ error: 'Pack Boost invalide' });
+  // One pending request per user: re-picking a pack replaces it.
+  await q("UPDATE boost_requests SET status='replaced', decided_at=? WHERE user_id=? AND status='pending'",
+    [Date.now(), req.user.id]);
+  const id = await insertId(
+    'INSERT INTO boost_requests(user_id,pack,amount_cents,created_at) VALUES(?,?,?,?)',
+    [req.user.id, pack, BOOSTS[pack].amount, Date.now()]);
+  res.status(201).json({ ok: true, request_id: id, pack,
+    name: BOOSTS[pack].name, price_cad: BOOSTS[pack].amount / 100, taxes_included: true,
+    interac_email: INTERAC_EMAIL,
+    interac_message: `${req.user.email} — ${BOOSTS[pack].name}`,
+    note: 'Envoie le virement Interac avec ce message. Ton Boost est activé dans les 24 h après réception du paiement.' });
+}));
+app.delete('/api/boost/request', auth, h(async (req, res) => {
+  await q("UPDATE boost_requests SET status='cancelled', decided_at=? WHERE user_id=? AND status='pending'",
+    [Date.now(), req.user.id]);
+  res.json({ ok: true });
+}));
+
+// --- Badge vérifié (vérification photo) -------------------------------------
+// User gets a pose code, uploads a selfie showing that code written on paper
+// (or clearly the same face as the main photo). Selfie is private: stored in
+// verification_requests, visible only to admin, purged after the decision.
+async function verificationState(u) {
+  const latest = await one(
+    'SELECT id,status,code,created_at,decided_at FROM verification_requests WHERE user_id=? ORDER BY id DESC LIMIT 1',
+    [u.id]);
+  let code = u.verification_code || '';
+  if (!isVerified(u) && !code) {
+    code = 'XGS-' + crypto.randomBytes(2).toString('hex').toUpperCase();
+    await q('UPDATE users SET verification_code=? WHERE id=?', [code, u.id]);
+  }
+  return { verified: isVerified(u), code: isVerified(u) ? '' : code,
+    status: isVerified(u) ? 'approved' : (latest ? latest.status : 'none'),
+    submitted_at: latest ? Number(latest.created_at) : 0,
+    has_profile_photo: !!(await one('SELECT id FROM photos WHERE user_id=? LIMIT 1', [u.id])) };
+}
+app.get('/api/verification', auth, h(async (req, res) =>
+  res.json(await verificationState(req.user))));
+app.post('/api/verification', auth, upload.single('photo'), h(async (req, res) => {
+  if (isVerified(req.user)) return res.status(409).json({ error: 'Ton profil est déjà vérifié ✅' });
+  if (!req.file) return res.status(400).json({ error: 'Selfie requis (jpg/png/webp, 5 Mo max)' });
+  if (!await one('SELECT id FROM photos WHERE user_id=? LIMIT 1', [req.user.id]))
+    return res.status(400).json({ error: "Ajoute d'abord une photo de profil : on compare ton selfie avec elle." });
+  const st = await verificationState(req.user); // ensures a code exists
+  // Replace any pending selfie (old blob deleted with the row).
+  await q("DELETE FROM verification_requests WHERE user_id=? AND status='pending'", [req.user.id]);
+  const id = await insertId(
+    'INSERT INTO verification_requests(user_id,data,mime,code,created_at) VALUES(?,?,?,?,?)',
+    [req.user.id, req.file.buffer, req.file.mimetype, st.code, Date.now()]);
+  res.status(201).json({ ok: true, request_id: id, status: 'pending',
+    note: 'Demande envoyée. Ton badge ✓ Vérifié apparaît après approbation (24 h max). Ton selfie reste privé et est supprimé après la décision.' });
+}));
+app.delete('/api/verification', auth, h(async (req, res) => {
+  await q("DELETE FROM verification_requests WHERE user_id=? AND status='pending'", [req.user.id]);
+  res.json({ ok: true });
+}));
 
 // Manual Interac e-Transfer activation: owner checks receipt, then activates
 // here (or via /admin.html). Protected by ADMIN_PASSWORD env var.
 const adminFails = new Map(); // ip -> {count, until}
-app.post('/api/admin/activate', h(async (req, res) => {
-  if (!process.env.ADMIN_PASSWORD)
-    return res.status(503).json({ error: 'Admin pas configuré (ADMIN_PASSWORD manquant)' });
+function checkAdmin(req, res, password) {
+  if (!process.env.ADMIN_PASSWORD) {
+    res.status(503).json({ error: 'Admin pas configuré (ADMIN_PASSWORD manquant)' }); return false;
+  }
   const ip = req.ip || 'unknown';
   const rec = adminFails.get(ip);
-  if (rec && rec.until > Date.now())
-    return res.status(429).json({ error: 'Trop de tentatives, réessaie plus tard' });
-  const given = crypto.createHash('sha256').update(String((req.body || {}).password || '')).digest();
+  if (rec && rec.until > Date.now()) {
+    res.status(429).json({ error: 'Trop de tentatives, réessaie plus tard' }); return false;
+  }
+  const given = crypto.createHash('sha256').update(String(password || '')).digest();
   const expected = crypto.createHash('sha256').update(process.env.ADMIN_PASSWORD).digest();
   if (!crypto.timingSafeEqual(given, expected)) {
     const count = (rec && rec.last > Date.now() - 15 * 60 * 1000 ? rec.count : 0) + 1;
     adminFails.set(ip, { count, last: Date.now(),
       until: count >= 10 ? Date.now() + 15 * 60 * 1000 : 0 });
-    return res.status(401).json({ error: 'Mot de passe admin invalide' });
+    res.status(401).json({ error: 'Mot de passe admin invalide' }); return false;
   }
   adminFails.delete(ip);
+  return true;
+}
+app.post('/api/admin/activate', h(async (req, res) => {
+  if (!checkAdmin(req, res, (req.body || {}).password)) return;
   const plan = (req.body || {}).plan;
   if (!PLANS[plan]) return res.status(400).json({ error: 'Plan invalide (plus ou gold)' });
   const em = clean((req.body || {}).email, 200).toLowerCase();
@@ -392,6 +512,94 @@ app.post('/api/admin/activate', h(async (req, res) => {
   const until = Math.max(Date.now(), Number(u.premium_until) || 0) + 30 * 24 * 3600 * 1000;
   await q('UPDATE users SET plan=?, premium_until=? WHERE id=?', [plan, until, u.id]);
   res.json({ ok: true, email: em, plan, premium_until: new Date(until).toISOString() });
+}));
+
+async function grantBoost(u, pack) {
+  const until = Math.max(Date.now(), Number(u.boost_until) || 0) + BOOSTS[pack].hours * 3600 * 1000;
+  await q('UPDATE users SET boost_until=? WHERE id=?', [until, u.id]);
+  await q("UPDATE boost_requests SET status='activated', decided_at=? WHERE user_id=? AND status='pending'",
+    [Date.now(), u.id]);
+  return until;
+}
+app.post('/api/admin/boost-activate', h(async (req, res) => {
+  if (!checkAdmin(req, res, (req.body || {}).password)) return;
+  const pack = (req.body || {}).pack;
+  if (!BOOSTS[pack]) return res.status(400).json({ error: 'Pack Boost invalide' });
+  const em = clean((req.body || {}).email, 200).toLowerCase();
+  const u = await one('SELECT * FROM users WHERE email=?', [em]);
+  if (!u) return res.status(404).json({ error: 'Aucun compte avec cet email' });
+  const until = await grantBoost(u, pack);
+  res.json({ ok: true, email: em, pack, boost_until: new Date(until).toISOString() });
+}));
+
+// Pending Boost + verification requests for /admin.html review.
+app.post('/api/admin/pending', h(async (req, res) => {
+  if (!checkAdmin(req, res, (req.body || {}).password)) return;
+  const boosts = await q(`SELECT b.id,b.pack,b.amount_cents,b.created_at,u.email,u.name,u.boost_until
+    FROM boost_requests b JOIN users u ON u.id=b.user_id
+    WHERE b.status='pending' ORDER BY b.created_at ASC`);
+  const verifs = await q(`SELECT v.id,v.user_id,v.code,v.created_at,u.email,u.name,u.age,u.city,u.photo_url
+    FROM verification_requests v JOIN users u ON u.id=v.user_id
+    WHERE v.status='pending' ORDER BY v.created_at ASC`);
+  const out = [];
+  for (const v of verifs) {
+    const photos = await photosOf(v.user_id);
+    out.push({ id: v.id, code: v.code, created_at: Number(v.created_at), email: v.email,
+      name: v.name, age: v.age, city: v.city,
+      profile_photo_url: (photos.find(p => p.is_main) || photos[0] || {}).url || v.photo_url || '' });
+  }
+  res.json({ boosts: boosts.map(b => ({ id: b.id, pack: b.pack,
+      name: BOOSTS[b.pack] ? BOOSTS[b.pack].name : b.pack,
+      price_cad: Number(b.amount_cents) / 100, created_at: Number(b.created_at),
+      email: b.email, user_name: b.name, boost_until: Number(b.boost_until) || 0 })),
+    verifications: out });
+}));
+app.post('/api/admin/boost/decide', h(async (req, res) => {
+  if (!checkAdmin(req, res, (req.body || {}).password)) return;
+  const r = await one("SELECT * FROM boost_requests WHERE id=? AND status='pending'",
+    [Number((req.body || {}).request_id)]);
+  if (!r) return res.status(404).json({ error: 'Demande Boost introuvable ou déjà traitée' });
+  if ((req.body || {}).decision === 'reject') {
+    await q("UPDATE boost_requests SET status='rejected', decided_at=? WHERE id=?", [Date.now(), r.id]);
+    return res.json({ ok: true, status: 'rejected' });
+  }
+  if (!BOOSTS[r.pack]) return res.status(400).json({ error: 'Pack Boost invalide' });
+  const u = await one('SELECT * FROM users WHERE id=?', [r.user_id]);
+  const until = await grantBoost(u, r.pack);
+  res.json({ ok: true, status: 'activated', email: u.email, pack: r.pack,
+    boost_until: new Date(until).toISOString() });
+}));
+// Private verification selfie: admin password in header only, never public.
+app.get('/api/admin/verification-photo/:id', h(async (req, res) => {
+  if (!checkAdmin(req, res, req.headers['x-admin-password'])) return;
+  const v = await one('SELECT data,mime FROM verification_requests WHERE id=?',
+    [Number(req.params.id)]);
+  if (!v || !v.data) return res.status(404).json({ error: 'Selfie introuvable (déjà traité ?)' });
+  res.setHeader('Content-Type', v.mime || 'image/jpeg');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(Buffer.isBuffer(v.data) ? v.data
+    : typeof v.data === 'string' && v.data.startsWith('\\x')
+      ? Buffer.from(v.data.slice(2), 'hex') : Buffer.from(v.data));
+}));
+app.post('/api/admin/verification/decide', h(async (req, res) => {
+  if (!checkAdmin(req, res, (req.body || {}).password)) return;
+  const r = await one("SELECT * FROM verification_requests WHERE id=? AND status='pending'",
+    [Number((req.body || {}).request_id)]);
+  if (!r) return res.status(404).json({ error: 'Demande de vérification introuvable ou déjà traitée' });
+  const approve = (req.body || {}).decision === 'approve';
+  // Purge the selfie blob either way; only the decision is kept.
+  await q('UPDATE verification_requests SET status=?, decided_at=?, data=NULL WHERE id=?',
+    [approve ? 'approved' : 'rejected', Date.now(), r.id]);
+  if (approve) {
+    await q("UPDATE users SET verified=1, verified_at=?, verification_code='' WHERE id=?",
+      [Date.now(), r.user_id]);
+  } else {
+    // Fresh code for the next try.
+    await q('UPDATE users SET verification_code=? WHERE id=?',
+      ['XGS-' + crypto.randomBytes(2).toString('hex').toUpperCase(), r.user_id]);
+  }
+  const u = await one('SELECT email FROM users WHERE id=?', [r.user_id]);
+  res.json({ ok: true, status: approve ? 'approved' : 'rejected', email: u ? u.email : '' });
 }));
 app.post('/api/checkout', auth, h(async (req, res) => {
   const plan = req.body && req.body.plan;
