@@ -33,9 +33,13 @@
 <p id="auth-error" class="err"></p></div>
 <h2 class="tag">Abonnements Premium</h2>
 <div class="card"><h3>⭐ Premium Plus — 14,99 $ / 30 jours</h3>
-<p>Voir qui t'a aimé, badge Plus, likes illimités.</p></div>
+<p>Voir qui t'a aimé, badge Plus, likes illimités. Taxes incluses.</p></div>
 <div class="card"><h3>👑 Premium Gold — 29,99 $ / 30 jours</h3>
-<p>Super Likes illimités, voir qui t'a aimé, badge Gold, priorité dans Découvrir.</p>
+<p>Super Likes illimités, voir qui t'a aimé, badge Gold, priorité dans Découvrir. Taxes incluses.</p></div>
+<div class="card"><h3>🚀 Boost Profil — dès 6,99 $</h3>
+<p>Ton profil en <b>premier dans Découvrir</b> : 24 h 6,99 $ · 3 jours 14,99 $ · 7 jours 24,99 $. Taxes incluses.</p></div>
+<div class="card"><h3>✓ Badge Vérifié — gratuit</h3>
+<p>Envoie un selfie de vérification, on le compare à ta photo de profil et ton profil affiche le badge <b>✓ Vérifié</b>. Plus de confiance, plus de matchs.</p>
 <p>Paiement par <b>Interac e-Transfer</b>. Crée ton compte, puis onglet <b>Premium</b> pour les instructions.</p></div></section>
 
 <section id="app" hidden>
@@ -45,8 +49,10 @@
 <div id="chat" hidden><h3 id="chat-title"></h3><div id="chat-msgs"></div>
 <form id="chat-form"><input id="chat-input" placeholder="Ton message..." maxlength="2000" required>
 <button class="gold">Envoyer</button></form></div></div>
-<div id="view-premium" class="view" hidden><h2>Premium</h2><div id="plans"></div></div>
-<div id="view-profile" class="view" hidden><h2>Mon profil</h2>
+<div id="view-premium" class="view" hidden><h2>Premium &amp; Boost 🚀</h2><div id="plans"></div><div id="boost-area"></div></div>
+<div id="view-profile" class="view" hidden><h2>Mon profil</h2><div id="profile-status"></div>
+<div class="card gallery-box" id="verification-box"><h3>✓ Badge Vérifié — gratuit</h3>
+<div id="verification-area"><p class="hint">Chargement…</p></div></div>
 <div class="card gallery-box"><h3>📸 Mes photos</h3>
 <p class="hint">Ajoute jusqu'à 10 photos. Touche « Principale » pour choisir ta photo de profil.</p>
 <div id="gallery" class="gallery"></div>
