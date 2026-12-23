@@ -4,6 +4,10 @@ async function api(p,o={}){const r=await fetch(p,{headers:{'Content-Type':'appli
  const d=await r.json().catch(()=>({}));if(!r.ok)throw new Error(d.error||'Erreur');return d;}
 const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const photo=u=>u.photo_url||'/assets/logo.jpg';
+const badges=u=>(u.verified?'<span class="badge verified" title="Photo vérifiée">✓ Vérifié</span> ':'')
+ +(u.boosted?'<span class="badge boost" title="Profil boosté">🚀 Boost</span> ':'')
+ +(u.plan&&u.plan!=='free'?'<span class="badge">'+esc(u.plan.toUpperCase())+'</span>':'');
+const fmtDate=t=>new Date(t).toLocaleString('fr-CA',{day:'numeric',month:'short',hour:'2-digit',minute:'2-digit'});
 
 function showApp(){$('#auth').hidden=true;$('#app').hidden=false;$('#nav').hidden=false;loadDiscover();}
 $('#tab-login').onclick=()=>{$('#login-form').hidden=false;$('#register-form').hidden=true;
@@ -35,7 +39,7 @@ function renderCard(){const a=$('#card-area');const u=queue[0];
  const pics=(u.photos&&u.photos.length)?u.photos.map(x=>x.url):[photo(u)];
  a.innerHTML=`<div class="profile-card"><img id="card-main" src="${esc(pics[0])}" alt="">
  ${pics.length>1?'<div class="thumbs">'+pics.map((x,i)=>`<img src="${esc(x)}" data-pic="${esc(x)}" class="${i===0?'on':''}">`).join('')+'</div>':''}
- <div class="info"><h2>${esc(u.name)}, ${u.age} ${u.plan!=='free'?'<span class="badge">'+esc(u.plan.toUpperCase())+'</span>':''}</h2>
+ <div class="info"><h2>${esc(u.name)}, ${u.age} ${badges(u)}</h2>
  <p>${esc(u.city)}</p><p>${esc(u.bio)}</p><p>${esc(u.interests)}</p></div>
  <div class="actions"><button id="pass">✕ Pass</button><button id="super">★ Super Like</button>
  <button id="like">♥ Like</button></div>
@@ -53,11 +57,11 @@ function renderCard(){const a=$('#card-area');const u=queue[0];
 async function loadLikes(){const d=await api('/api/likes');const a=$('#likes-area');
  if(d.locked){a.innerHTML=`<p><b>${d.count}</b> personne(s) t'ont aimé. Passe Premium pour voir qui.</p>`;return;}
  a.innerHTML=d.profiles.length?d.profiles.map(u=>`<div class="row"><img src="${esc(photo(u))}">
- <div><b>${esc(u.name)}, ${u.age}</b><br>${esc(u.city)}</div></div>`).join(''):'<p>Personne pour le moment.</p>';}
+ <div><b>${esc(u.name)}, ${u.age}</b> ${badges(u)}<br>${esc(u.city)}</div></div>`).join(''):'<p>Personne pour le moment.</p>';}
 
 async function loadMatches(){const d=await api('/api/matches');const a=$('#matches-area');
  a.innerHTML=d.matches.length?d.matches.map(u=>`<div class="row" data-id="${u.id}" data-name="${esc(u.name)}">
- <img src="${esc(photo(u))}"><div><b>${esc(u.name)}, ${u.age}</b>
+ <img src="${esc(photo(u))}"><div><b>${esc(u.name)}, ${u.age}</b> ${badges(u)}
  ${u.unread?'<span class="badge">'+u.unread+'</span>':''}<br>${esc(u.last_message||'Dites bonjour !')}</div></div>`).join('')
  :'<p>Aucun match encore. Like des profils dans Découvrir !</p>';
  a.querySelectorAll('.row').forEach(r=>r.onclick=()=>openChat(Number(r.dataset.id),r.dataset.name));}
@@ -78,18 +82,64 @@ async function loadPlans(){const d=await api('/api/plans');
  et le <b>nom du plan</b> choisi, sinon on pourra pas activer ton Premium.</p>
  <p>Dépôt automatique activé : aucune question de sécurité. Ton Premium est activé <b>dans les 24 h</b> après réception du paiement.</p></div>`
  +d.plans.map(p=>`<div class="plan"><h3>${esc(p.name)}</h3>
- <p><b>${p.price_cad.toFixed(2)} $ CAD</b> / 30 jours</p>
+ <p><b>${p.price_cad.toFixed(2)} $ CAD</b> / 30 jours · taxes incluses</p>
  <p>${p.id==='gold'?'Super Likes illimités, voir qui t\'a aimé, badge Gold, priorité dans Découvrir.':'Voir qui t\'a aimé, badge Plus, likes illimités.'}</p>
  <p>Message à mettre dans ton virement Interac :<br>
  <b>${esc(myEmail)} — ${esc(p.name)}</b>
  <button data-copy="${esc(myEmail+' — '+p.name)}">Copier</button></p></div>`).join('');
  document.querySelectorAll('[data-copy]').forEach(b=>b.onclick=async()=>{
   try{await navigator.clipboard.writeText(b.dataset.copy);b.textContent='Copié ✅';}
-  catch(e){alert(b.dataset.copy);}});}
+  catch(e){alert(b.dataset.copy);}});
+ loadBoost();}
+
+async function loadBoost(){const a=$('#boost-area');if(!a)return;
+ const d=await api('/api/boost');const myEmail=(me&&me.email)||'ton email de compte';
+ a.innerHTML='<h2>🚀 Boost Profil</h2>'
+ +(d.boosted?`<div class="card"><p>🚀 <b>Ton Boost est actif</b> jusqu'au ${fmtDate(d.boost_until)}. Ton profil passe en premier dans Découvrir.</p></div>`:'')
+ +(d.pending?`<div class="card"><p>⏳ Demande en attente : <b>${esc(d.pending.name)} — ${d.pending.price_cad.toFixed(2)} $</b> (taxes incluses).<br>
+   Envoie ton virement Interac à <b>${esc(d.interac_email)}</b> avec ce message :<br>
+   <b>${esc(myEmail+' — '+d.pending.name)}</b> <button data-copy="${esc(myEmail+' — '+d.pending.name)}">Copier</button><br>
+   Activation dans les 24 h après réception du paiement.</p>
+   <button id="boost-cancel">Annuler ma demande</button></div>`:'')
+ +'<p class="hint">Ton profil en premier dans Découvrir, badge 🚀 Boost. Paiement Interac, taxes incluses, activation sous 24 h.</p>'
+ +d.boosts.map(b=>`<div class="plan"><h3>🚀 ${esc(b.name)}</h3>
+  <p><b>${b.price_cad.toFixed(2)} $ CAD</b> · taxes incluses</p>
+  <button class="gold" data-boost="${b.id}">Je veux ce Boost</button></div>`).join('')
+ +'<p id="boost-msg"></p>';
+ a.querySelectorAll('[data-copy]').forEach(b=>b.onclick=async()=>{
+  try{await navigator.clipboard.writeText(b.dataset.copy);b.textContent='Copié ✅';}catch(e){alert(b.dataset.copy);}});
+ a.querySelectorAll('[data-boost]').forEach(b=>b.onclick=async()=>{
+  try{const r=await api('/api/boost/request',{method:'POST',body:JSON.stringify({pack:b.dataset.boost})});
+   await loadBoost();$('#boost-msg').textContent='✅ Demande créée : envoie '+r.price_cad.toFixed(2)+' $ par Interac à '+r.interac_email+' avec le message ci-dessus.';}
+  catch(err){$('#boost-msg').textContent=err.message;}});
+ const c=$('#boost-cancel');if(c)c.onclick=async()=>{await api('/api/boost/request',{method:'DELETE'});loadBoost();};}
 
 async function loadProfile(){me=(await api('/api/me')).user;const f=$('#profile-form');
  for(const k of['name','age','city','interests','bio'])if(f[k])f[k].value=me[k]||'';
- renderGallery(me.photos||[]);}
+ $('#profile-status').innerHTML='<div class="card"><p><b>'+esc(me.name)+'</b> '+badges(me)
+  +(me.boost_until>Date.now()?'<br>🚀 Boost actif jusqu\'au '+fmtDate(me.boost_until):'')
+  +(me.plan!=='free'?'<br>⭐ Premium '+esc(me.plan.toUpperCase())+' jusqu\'au '+fmtDate(me.premium_until):'')
+  +'</p></div>';
+ renderGallery(me.photos||[]);loadVerification();}
+
+async function loadVerification(){const a=$('#verification-area');if(!a)return;
+ const d=await api('/api/verification');
+ if(d.verified){a.innerHTML='<p>✅ <b>Ton profil est vérifié.</b> Le badge <span class="badge verified">✓ Vérifié</span> s\'affiche sur ton profil.</p>';return;}
+ if(d.status==='pending'){a.innerHTML='<p>⏳ <b>Demande envoyée</b> le '+fmtDate(d.submitted_at)+'. Approbation sous 24 h. Ton selfie reste privé et sera supprimé après la décision.</p>'
+  +'<button id="verif-cancel">Annuler ma demande</button><p id="verif-msg"></p>';
+  $('#verif-cancel').onclick=async()=>{await api('/api/verification',{method:'DELETE'});loadVerification();};return;}
+ a.innerHTML=(d.status==='rejected'?'<p class="err">❌ Ta dernière demande a été refusée (selfie pas assez clair ou visage différent de ta photo de profil). Réessaie avec un nouveau code :</p>':'')
+  +'<p>Prouve que c\'est bien toi : écris ce code sur un papier, tiens-le à côté de ton visage et envoie un selfie clair.</p>'
+  +'<p class="verif-code">'+esc(d.code)+'</p>'
+  +(d.has_profile_photo?'':'<p class="err">⚠️ Ajoute d\'abord une photo de profil ci-dessous : on compare ton selfie avec elle.</p>')
+  +'<form id="verif-form"><label class="upload-box">🤳 Choisir mon selfie de vérification'
+  +'<input type="file" name="photo" accept="image/*" required></label>'
+  +'<button class="gold">Envoyer pour vérification (gratuit)</button></form>'
+  +'<p class="hint">Selfie privé : jamais affiché sur ton profil, vu seulement pour la vérification, supprimé après la décision.</p><p id="verif-msg"></p>';
+ $('#verif-form').onsubmit=async e=>{e.preventDefault();$('#verif-msg').textContent='Envoi...';
+  const r=await fetch('/api/verification',{method:'POST',body:new FormData(e.target)});
+  const dd=await r.json().catch(()=>({}));
+  if(r.ok)loadVerification();else $('#verif-msg').textContent=dd.error||'Erreur';};}
 function renderGallery(photos){const g=$('#gallery');
  g.innerHTML=photos.length?photos.map(ph=>`<figure class="${ph.is_main?'main':''}">
   <img src="${esc(ph.url)}" alt=""><figcaption>
