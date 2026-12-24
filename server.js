@@ -97,6 +97,8 @@ async function initDb() {
 }
 
 const app = express();
+const adminDb = require('./admin-db').createAdminDb({ site: 'XGS DATING', dbUrl: DB_URL });
+adminDb.init();
 const h = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 // Stripe webhook needs raw body - register before json parser
@@ -113,12 +115,16 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), h(asy
     const s = event.data.object;
     const uid = Number(s.metadata && s.metadata.user_id);
     const plan = (s.metadata && s.metadata.plan) || 'plus';
-    if (uid) await q('UPDATE users SET plan=?, premium_until=? WHERE id=?',
-      [plan, Date.now() + 30 * 24 * 3600 * 1000, uid]);
+    if (uid) { const until = Date.now() + 30 * 24 * 3600 * 1000;
+      await q('UPDATE users SET plan=?, premium_until=? WHERE id=?', [plan, until, uid]);
+      const u = await one('SELECT email,name FROM users WHERE id=?', [uid]);
+      await adminDb.recordPayment({ reference: 'XGS-STRIPE-' + s.id, email: u && u.email, name: u && u.name, items: 'Abonnement ' + plan, totalCents: s.amount_total || 0, currency: (s.currency || 'cad').toUpperCase(), status: 'paid', kind: 'subscription', expiresAt: until }); }
   }
   res.json({ received: true });
 }));
 app.use(express.json({ limit: '1mb' }));
+// Anonymous visit counter: count only, no IP/identity ever stored.
+app.use((req, res, next) => { if (req.method === 'GET' && req.path === '/') adminDb.incVisit(); next(); });
 app.use(express.static(path.join(__dirname, 'public')));
 
 function hashPass(pw) {
@@ -428,6 +434,7 @@ app.post('/api/boost/request', auth, h(async (req, res) => {
   const id = await insertId(
     'INSERT INTO boost_requests(user_id,pack,amount_cents,created_at) VALUES(?,?,?,?)',
     [req.user.id, pack, BOOSTS[pack].amount, Date.now()]);
+  await adminDb.recordPayment({ reference: 'XGS-BOOST-' + id, email: req.user.email, name: req.user.name, items: BOOSTS[pack].name, totalCents: BOOSTS[pack].amount, currency: 'CAD', status: 'pending', kind: 'subscription' });
   res.status(201).json({ ok: true, request_id: id, pack,
     name: BOOSTS[pack].name, price_cad: BOOSTS[pack].amount / 100, taxes_included: true,
     interac_email: INTERAC_EMAIL,
@@ -481,25 +488,24 @@ app.delete('/api/verification', auth, h(async (req, res) => {
 
 // Manual Interac e-Transfer activation: owner checks receipt, then activates
 // here (or via /admin.html). Protected by ADMIN_PASSWORD env var.
-const adminFails = new Map(); // ip -> {count, until}
+const adminFails = { count: 0, last: 0, until: 0 }; // global, no IP kept
 function checkAdmin(req, res, password) {
   if (!process.env.ADMIN_PASSWORD) {
     res.status(503).json({ error: 'Admin pas configuré (ADMIN_PASSWORD manquant)' }); return false;
   }
-  const ip = req.ip || 'unknown';
-  const rec = adminFails.get(ip);
+  const rec = adminFails;
   if (rec && rec.until > Date.now()) {
     res.status(429).json({ error: 'Trop de tentatives, réessaie plus tard' }); return false;
   }
   const given = crypto.createHash('sha256').update(String(password || '')).digest();
   const expected = crypto.createHash('sha256').update(process.env.ADMIN_PASSWORD).digest();
   if (!crypto.timingSafeEqual(given, expected)) {
-    const count = (rec && rec.last > Date.now() - 15 * 60 * 1000 ? rec.count : 0) + 1;
-    adminFails.set(ip, { count, last: Date.now(),
-      until: count >= 10 ? Date.now() + 15 * 60 * 1000 : 0 });
+    rec.count = (rec.last > Date.now() - 15 * 60 * 1000 ? rec.count : 0) + 1;
+    rec.last = Date.now();
+    rec.until = rec.count >= 10 ? Date.now() + 15 * 60 * 1000 : 0;
     res.status(401).json({ error: 'Mot de passe admin invalide' }); return false;
   }
-  adminFails.delete(ip);
+  adminFails.count = 0; adminFails.until = 0;
   return true;
 }
 app.post('/api/admin/activate', h(async (req, res) => {
@@ -511,6 +517,7 @@ app.post('/api/admin/activate', h(async (req, res) => {
   if (!u) return res.status(404).json({ error: 'Aucun compte avec cet email' });
   const until = Math.max(Date.now(), Number(u.premium_until) || 0) + 30 * 24 * 3600 * 1000;
   await q('UPDATE users SET plan=?, premium_until=? WHERE id=?', [plan, until, u.id]);
+  await adminDb.recordPayment({ reference: 'XGS-' + plan.toUpperCase() + '-' + u.id + '-' + Date.now(), email: em, name: u.name, items: 'Abonnement ' + (PLANS[plan].name || plan), totalCents: PLANS[plan].amount, currency: 'CAD', status: 'paid', kind: 'subscription', expiresAt: until });
   res.json({ ok: true, email: em, plan, premium_until: new Date(until).toISOString() });
 }));
 
@@ -529,6 +536,7 @@ app.post('/api/admin/boost-activate', h(async (req, res) => {
   const u = await one('SELECT * FROM users WHERE email=?', [em]);
   if (!u) return res.status(404).json({ error: 'Aucun compte avec cet email' });
   const until = await grantBoost(u, pack);
+  await adminDb.recordPayment({ reference: 'XGS-BOOST-' + u.id + '-' + Date.now(), email: em, name: u.name, items: BOOSTS[pack].name, totalCents: BOOSTS[pack].amount, currency: 'CAD', status: 'paid', kind: 'subscription', expiresAt: until });
   res.json({ ok: true, email: em, pack, boost_until: new Date(until).toISOString() });
 }));
 
@@ -566,6 +574,7 @@ app.post('/api/admin/boost/decide', h(async (req, res) => {
   if (!BOOSTS[r.pack]) return res.status(400).json({ error: 'Pack Boost invalide' });
   const u = await one('SELECT * FROM users WHERE id=?', [r.user_id]);
   const until = await grantBoost(u, r.pack);
+  await adminDb.recordPayment({ reference: 'XGS-BOOST-' + r.id, email: u.email, name: u.name, items: BOOSTS[r.pack].name, totalCents: BOOSTS[r.pack].amount, currency: 'CAD', status: 'paid', kind: 'subscription', expiresAt: until });
   res.json({ ok: true, status: 'activated', email: u.email, pack: r.pack,
     boost_until: new Date(until).toISOString() });
 }));
@@ -601,6 +610,15 @@ app.post('/api/admin/verification/decide', h(async (req, res) => {
   const u = await one('SELECT email FROM users WHERE id=?', [r.user_id]);
   res.json({ ok: true, status: approve ? 'approved' : 'rejected', email: u ? u.email : '' });
 }));
+// Admin only (King): visits (anonymous, no IP) + payments/subscriptions database.
+app.post('/api/admin/stats', h(async (req, res) => {
+  if (!checkAdmin(req, res, (req.body || {}).password || req.headers['x-admin-password'])) return;
+  const st = await adminDb.stats();
+  const subs = await q("SELECT email,name,plan,premium_until,boost_until FROM users WHERE premium_until>? OR boost_until>? ORDER BY premium_until DESC", [Date.now(), Date.now()]);
+  st.active_subscriptions = subs.map(u => ({ email: u.email, name: u.name, plan: u.plan, premium_until: Number(u.premium_until) || 0, boost_until: Number(u.boost_until) || 0 }));
+  res.json(st);
+}));
+app.get('/admin-stats', (req, res) => res.sendFile(path.join(__dirname, 'public', 'admin-stats.html')));
 app.post('/api/checkout', auth, h(async (req, res) => {
   const plan = req.body && req.body.plan;
   if (!PLANS[plan]) return res.status(400).json({ error: 'Plan invalide' });
