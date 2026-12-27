@@ -124,7 +124,7 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), h(asy
 }));
 app.use(express.json({ limit: '1mb' }));
 // Anonymous visit counter: count only, no IP/identity ever stored.
-app.use((req, res, next) => { if (req.method === 'GET' && req.path === '/') adminDb.incVisit(); next(); });
+app.use((req, res, next) => { if (req.method === 'GET' && req.path === '/') adminDb.incVisit(req.headers['x-forwarded-for']||req.socket.remoteAddress,req.path); next(); });
 app.use(express.static(path.join(__dirname, 'public')));
 
 function hashPass(pw) {
